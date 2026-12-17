@@ -222,8 +222,8 @@ class TrainDataset(Dataset[RawTrainData]):
             for ds in (self._boundary_src.means, self._boundary_src.stds)
         )
         sizes = self._boundary_src.data.sizes
-        self._noise_shape = (2 * N_INPUT_TIMES, len(BOUNDARY_VARS))
-        self._noise_shape += (sizes["lat"], sizes["lon"])
+        n_vars, n_lat, n_lon = len(BOUNDARY_VARS), sizes["lat"], sizes["lon"]
+        self._noise_shape = (2 * N_INPUT_TIMES, n_vars, n_lat, n_lon)
         self._forcing_mean, self._forcing_std = means, stds
 
     def set_epoch(self, epoch: int) -> None:

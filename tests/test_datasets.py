@@ -93,3 +93,44 @@ def test_heat_flux_anomalies(src):
     hfds = src.data["hfds"].to_numpy()
     expected = (hfds[0] - hfds[73]) / 2
     np.testing.assert_allclose(anomalies[0].to_numpy(), expected, atol=1e-5)
+
+
+def noise_batch(dataset, indices):
+    raw = collate_raw_train_data([dataset[i] for i in indices])
+    return dataset.to_train_data(raw, CPU)
+
+
+def test_noise_forcing(src):
+    """forcing=False: same states and labels, forcing is N(0, 1) on wet cells, 0 on land."""
+    indices = list(range(0, 40, 2))
+    real = noise_batch(TrainDataset(src, steps=2), indices)
+    noisy_dataset = TrainDataset(src, steps=2, forcing=False, seed=3)
+    noisy = noise_batch(noisy_dataset, indices)
+    n_state = len(PROGNOSTIC_VARS) * 2
+    wet = src.masks.boundary.expand(len(indices), 2 * len(BOUNDARY_VARS), -1, -1)
+    for step in range(2):
+        (x_real, y_real), (x_noisy, y_noisy) = real[step], noisy[step]
+        torch.testing.assert_close(x_noisy[:, :n_state], x_real[:, :n_state])
+        torch.testing.assert_close(y_noisy, y_real)
+        forcing = x_noisy[:, n_state:]
+        assert torch.all(forcing[~wet] == 0)
+        values = forcing[wet].double()
+        assert abs(values.mean().item()) < 0.01
+        assert abs(values.std().item() - 1) < 0.01
+        # The normalized forcing is exactly the drawn noise, up to float32 rounding
+        for sample, idx in enumerate(indices):
+            rng = np.random.default_rng((3, 0, idx, step))
+            z = rng.standard_normal(noisy_dataset._noise_shape)[:2]
+            z = torch.from_numpy(z.reshape(-1, *z.shape[2:])).float()
+            expected = torch.where(wet[sample], z, 0.0)
+            torch.testing.assert_close(forcing[sample], expected, atol=1e-5, rtol=0)
+
+
+def test_noise_forcing_depends_on_epoch_only(src):
+    dataset = TrainDataset(src, steps=1, forcing=False, seed=3)
+    first = noise_batch(dataset, [4]).get_input(0)
+    torch.testing.assert_close(noise_batch(dataset, [4]).get_input(0), first)
+    other = TrainDataset(src, steps=1, forcing=False, seed=3)
+    torch.testing.assert_close(noise_batch(other, [4]).get_input(0), first)
+    dataset.set_epoch(1)
+    assert not torch.equal(noise_batch(dataset, [4]).get_input(0), first)

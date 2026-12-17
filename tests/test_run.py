@@ -107,3 +107,23 @@ def test_shipped_configs():
     assert train.steps == 4
     assert str(train.train_time) == "1975-01-03 to 2013-10-05"
     EvalConfig.from_yaml_and_cli([str(CONFIGS / "eval.yaml")])
+
+
+def test_train_with_noise_forcing(train_config, eval_config, no_plots):
+    train_config.data.forcing = False
+    train_config.epochs = 1
+    with MultitonScope():
+        trainer = Trainer(train_config)
+        trainer.run()
+        assert trainer.train_loader.dataset.epoch == 1
+        assert trainer.val_loader.dataset.epoch == 0
+        assert not trainer.train_loader.dataset.forcing
+    assert (train_config.experiment.nets_dir / "ema_ckpt.pt").is_file()
+    saved = TrainConfig.from_yaml_and_cli(
+        [str(train_config.experiment.output_dir / "config.yaml")]
+    )
+    assert saved.data.forcing is False
+
+    eval_config.data.forcing = False
+    with MultitonScope(), pytest.raises(NotImplementedError):
+        Eval(eval_config)
