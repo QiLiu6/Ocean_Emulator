@@ -2,10 +2,9 @@ import gc
 
 import matplotlib.pyplot as plt
 import numpy as np
+import wandb
 from matplotlib.colors import Colormap
 from matplotlib.figure import Figure
-
-from ocean_emulators.utils.wandb import WandBLogger
 
 
 def get_cmap_limits(data: np.ndarray, diverging=False) -> tuple[float, float]:
@@ -91,7 +90,6 @@ def plot_paneled_data(
     fig = plot_imshow(
         all_data, vmin=vmin, vmax=vmax, cmap=cmap, nan_padding=not diverging
     )
-    wandb = WandBLogger.get_instance()
     wandb_image = wandb.Image(fig, caption=caption)
     plt.close(fig)
 

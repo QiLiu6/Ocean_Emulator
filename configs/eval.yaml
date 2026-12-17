@@ -1,0 +1,17 @@
+# One-year forecast of the released residual model in the held-out year.
+experiment:
+  name: residual_2014-10-05
+  base_output_dir: /scratch/ql2221/AI/Claude/Ocean_Emulator/runs
+  rand_seed: 15
+  wandb:
+    mode: online
+    entity: qiliu2221
+    project: Claude_Ocean_Emulator
+
+data:
+  data_root: /scratch/ql2221/AI/Claude/Ocean_Emulator/data/fomo_onedeg_window
+
+ckpt_path: /scratch/ql2221/AI/Claude/Ocean_Emulator/checkpoints/onedeg_variants/normalized_delta/ema_ckpt.pt
+inference_time: {start: 2014-10-05, end: 2015-10-05}
+num_model_steps_forward: 37   # model steps between writes
+save_zarr: true

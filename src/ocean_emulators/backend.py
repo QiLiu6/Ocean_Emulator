@@ -1,107 +1,43 @@
 import logging
+import os
 
 import torch
 
+from ocean_emulators.utils.device import set_device
+from ocean_emulators.utils.distributed import (
+    DistributedConfig,
+    init_distributed_mode,
+    started_by_torchrun,
+)
+
 logger = logging.getLogger(__name__)
 
-import os
 
-from ocean_emulators.config import (
-    DistributedConfig,
-    EvalBackendConfig,
-    TrainBackendConfig,
-)
-from ocean_emulators.utils.device import set_device
-from ocean_emulators.utils.distributed import init_distributed_mode
-
-
-def _cuda_diagnostics() -> str:
-    """Return a short string that helps debug why CUDA is (not) available."""
-    visible = os.getenv("CUDA_VISIBLE_DEVICES", None)
-    return (
-        "CUDA diagnostics: "
-        f"torch={torch.__version__}, "
-        f"torch.version.cuda={torch.version.cuda}, "
-        f"torch.cuda.is_available()={torch.cuda.is_available()}, "
-        f"torch.cuda.device_count()={torch.cuda.device_count()}, "
-        f"CUDA_VISIBLE_DEVICES={visible!r}"
-    )
-
-
-def init_train_backend(
-    backend: TrainBackendConfig,
-) -> tuple[torch.device, DistributedConfig | None]:
-    """Given backend config, get the device and (if any) distributed configuration."""
-    match backend:
-        case "cpu":
-            device = torch.device("cpu")
-            dist_cfg = None
-        case "cuda":
-            if not torch.cuda.is_available():
-                raise RuntimeError(
-                    "Requested backend='cuda' but CUDA is not available. "
-                    + _cuda_diagnostics()
-                )
-            device = torch.device("cuda")
-            dist_cfg = None
-        case "nccl":
-            if not torch.cuda.is_available():
-                raise RuntimeError(
-                    "Requested backend='nccl' but CUDA is not available. "
-                    + _cuda_diagnostics()
-                )
-            device = torch.device("cuda")
-            dist_cfg = init_distributed_mode()
-        case "auto" if torch.cuda.is_available():
-            logger.info("auto backend detected CUDA")
-            device = torch.device("cuda")
-            try:
-                dist_cfg = init_distributed_mode()
-                logger.info("succeeded in initializing distributed mode")
-            except RuntimeError as e:
-                logger.info(
-                    f"Failed to initialize distributed mode, running on single GPU.",
-                    exc_info=e,
-                )
-                dist_cfg = None
-        case "auto":
-            logger.warning(
-                "auto backend: cuda not found, using CPU. " + _cuda_diagnostics()
-            )
-            device = torch.device("cpu")
-            dist_cfg = None
-        case _:
-            raise ValueError(f"Invalid backend: {backend}")
-
-    # We set this globally so we don't need to hand the device around.
-    # See https://github.com/suryadheeshjith/Ocean_Emulator/issues/87.
-    set_device(device)
-
-    return device, dist_cfg
-
-
-def init_eval_backend(backend: EvalBackendConfig) -> torch.device:
-    """Given evaluation backend config, get the device."""
-    match backend:
-        case "cpu":
-            device = torch.device("cpu")
-        case "cuda":
-            if not torch.cuda.is_available():
-                raise RuntimeError(
-                    "Requested backend='cuda' but CUDA is not available. "
-                    + _cuda_diagnostics()
-                )
-            device = torch.device("cuda")
-        case "auto" if torch.cuda.is_available():
-            logger.info("auto backend detected CUDA")
-            device = torch.device("cuda")
-        case "auto":
-            logger.warning(
-                "auto backend: cuda not found, using CPU. " + _cuda_diagnostics()
-            )
-            device = torch.device("cpu")
-        case _:
-            raise ValueError(f"Invalid backend: {backend}")
-
+def init_eval_backend(backend: str) -> torch.device:
+    """Choose the device: "cpu", "cuda", or "auto" (GPU if there is one)."""
+    available = torch.cuda.is_available()
+    if backend == "cuda" and not available:
+        raise RuntimeError(
+            f"CUDA is not available: torch={torch.__version__}, "
+            f"device_count={torch.cuda.device_count()}, "
+            f"CUDA_VISIBLE_DEVICES={os.getenv('CUDA_VISIBLE_DEVICES')!r}"
+        )
+    if backend == "auto":
+        backend = "cuda" if available else "cpu"
+    logger.info(f"Using {backend}")
+    device = torch.device(backend)
+    # Set globally so that the device does not have to be passed around.
     set_device(device)
     return device
+
+
+def init_train_backend(backend: str) -> tuple[torch.device, DistributedConfig | None]:
+    """Choose the device and join the other processes.
+
+    "nccl" requires multi-GPU training; "auto" uses it if started by torchrun.
+    """
+    device = init_eval_backend("cuda" if backend == "nccl" else backend)
+    multi_gpu = backend == "nccl" or (
+        backend == "auto" and device.type == "cuda" and started_by_torchrun()
+    )
+    return device, init_distributed_mode() if multi_gpu else None

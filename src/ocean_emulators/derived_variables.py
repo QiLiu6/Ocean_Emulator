@@ -1,5 +1,3 @@
-from collections.abc import Callable
-
 import torch
 from jaxtyping import Float
 
@@ -43,28 +41,6 @@ def compute_ocean_heat_content(
         total_HC_t = torch.where(surface_wet_mask, total_HC_t, torch.nan)
 
     return total_HC_t
-
-
-def compute_global_ocean_heat_content(
-    T: Float[Grid, "*batch depth"] | Float[Grid, "*batch hist depth"],
-    dz: torch.Tensor,
-    area_weighted_func: Callable,
-) -> torch.Tensor:
-    """Compute the global heat content of the ocean.
-
-    Args:
-        T: Temperature tensor of shape
-        dz: Depth tensor of shape (depth,)
-        area_weighted_func: Area weighted function
-    Returns:
-        Global heat content tensor of shape (batch_size,)
-    """
-    total_HC_t = compute_ocean_heat_content(T, dz)
-
-    # Area weighted sum
-    global_HC_t = area_weighted_func(total_HC_t)  # (batch,) [J]
-
-    return global_HC_t
 
 
 def add_derived_variables(tensor_out: torch.Tensor) -> dict[str, torch.Tensor]:

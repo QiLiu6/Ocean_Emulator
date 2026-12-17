@@ -1,5 +1,0 @@
-# Samudra OM4
-
-These configurations are our current best Samudra-style (UNet) model,
-trained on OM4 data. Major changes from the v1 model are that it is
-wider and uses a dynamically-weighted loss.

@@ -1,56 +1,34 @@
 import dataclasses
 import logging
-import re
-from collections import defaultdict
 from collections.abc import Callable
-from functools import cached_property
-from typing import TYPE_CHECKING, Literal, Self
+from pathlib import Path
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import torch
 import xarray as xr
 from einops import rearrange
-from jaxtyping import Bool
 
 if TYPE_CHECKING:
     from ocean_emulators.config import TimeConfig
 
 from ocean_emulators.constants import (
-    DEPTH_I_LEVELS,
-    DEPTH_LEVELS,
+    HIST,
     MASK_VARS,
+    PROGNOSTIC_VARS,
     BatchTimeSeriesOutput,
-    BoundaryVarNames,
     DictSingleChannelVar,
     Grid,
     GridMask,
     Input,
-    LoaderVersion,
     Prognostic,
     PrognosticMask,
-    PrognosticVarNames,
     SingleTimeSeriesOutput,
-    TensorMap,
 )
 from ocean_emulators.derived_variables import add_derived_variables
-from ocean_emulators.utils.location import ResolvedLocation
 from ocean_emulators.utils.multiton import Multiton
 
 logger = logging.getLogger(__name__)
-
-
-def _var_name_encode_level(var_name: str) -> bool:
-    """Check if the variable name encodes the level."""
-    var_name_encodes_level = re.compile(r"_[0-9]+")
-    return bool(var_name_encodes_level.search(var_name))
-
-
-def _is_compact(data: xr.Dataset, means: xr.Dataset, stds: xr.Dataset) -> bool:
-    return all(
-        not _var_name_encode_level(str(v))
-        for d in [data, means, stds]
-        for v in d.keys()
-    )
 
 
 @dataclasses.dataclass
@@ -64,106 +42,55 @@ class Masks:
         self.prognostic = self.prognostic.bool()
         self.boundary = self.boundary.bool()
 
-    def prognostic_with_hist(
-        self, hist: int
-    ) -> Bool[GridMask, " prognostic_vars*({hist}+1)"]:
-        return torch.concat([self.prognostic] * (hist + 1), dim=0)
+    def prognostic_with_hist(self) -> PrognosticMask:
+        """Mask for the 154 channels of two states."""
+        return torch.concat([self.prognostic] * (HIST + 1), dim=0)
 
 
 @dataclasses.dataclass
 class DataSource:
-    """Data source for the model."""
+    """OM4 states and forcing with their normalization statistics and ocean masks."""
 
-    name: str
     data: xr.Dataset
     means: xr.Dataset
     stds: xr.Dataset
     masks: Masks
-    forcing_revision_excluded: tuple[str, ...] = ()
 
-    @cached_property
-    def is_compact(self) -> bool:
-        """Check if the data source is compact."""
-        return _is_compact(self.data, self.means, self.stds)
-
-    def filter(
-        self,
-        var_names: PrognosticVarNames | BoundaryVarNames,
-        *,
-        prefix: str,
-    ) -> Self:
-        """Filter the data source to only include the specified variables (and levels).
-
-        If the dataset is compact, it will also filter the levels based on the
-        variable names (which encode the level in the name).
+    @classmethod
+    def from_root(cls, root: Path, *, use_dask: bool) -> Self:
+        """Open `OM4.zarr`, `OM4_means.zarr` and `OM4_stds.zarr` in `root`.
 
         Args:
-            var_names: Variable names to filter.
-            prefix: Prefix for the new data source name.
-
-        Returns:
-            A new `DataSource` only with the filtered variables and levels.
+            root: Data folder in the FOMO layout (see README).
+            use_dask: Read through dask (evaluation) or directly (training workers).
         """
-        name = f"{prefix}[{self.name}]"
-        if self.is_compact:
-            parsed_var_names, levels = [], []
-            for mangled_var_name in var_names:
-                if not _var_name_encode_level(mangled_var_name):
-                    parsed_var_names.append(mangled_var_name)
-                    continue
-                tokens = mangled_var_name.split("_")
-                var_name, level = tokens[0], int(tokens[1])
+        chunks: dict[str, int] | None = {} if use_dask else None
+        data, means, stds = (
+            xr.open_dataset(root / name, engine="zarr", chunks=chunks)
+            for name in ("OM4.zarr", "OM4_means.zarr", "OM4_stds.zarr")
+        )
+        return cls.from_datasets(data, means, stds)
 
-                parsed_var_names.append(var_name)
-                # Build set of total levels
-                if level not in levels:
-                    levels.append(level)
-
-            data = self.data[parsed_var_names]
-            means = self.means[parsed_var_names]
-            stds = self.stds[parsed_var_names]
-            if levels:
-                data = data.isel(lev=levels)
-                means = means.isel(lev=levels)
-                stds = stds.isel(lev=levels)
-
-            return dataclasses.replace(
-                self, name=name, data=data, means=means, stds=stds
-            )
-
-        data = self.data[var_names]
-        means = self.means[var_names]
-        stds = self.stds[var_names]
-
-        return dataclasses.replace(self, name=name, data=data, means=means, stds=stds)
-
-    def map(
-        self,
-        func: Callable[
-            [xr.Dataset, xr.Dataset, xr.Dataset],
-            tuple[xr.Dataset, xr.Dataset, xr.Dataset],
-        ],
-        *,
-        suffix: str | None = None,
+    @classmethod
+    def from_datasets(
+        cls, data: xr.Dataset, means: xr.Dataset, stds: xr.Dataset
     ) -> Self:
-        """Map the function over the data source."""
-        if suffix is None:
-            suffix = func.__qualname__
+        data = with_lat_lon_coords(data)
+        data, means, stds = add_heat_flux_anomalies(data, means, stds)
+        return cls(data, means, stds, extract_wet_mask(data))
 
-        data, means, stds = func(self.data.copy(), self.means.copy(), self.stds.copy())
-
+    def filter(self, var_names: list[str]) -> Self:
+        """Keep only the given variables, in the given order."""
         return dataclasses.replace(
-            self, name=f"{self.name}_{suffix}", data=data, means=means, stds=stds
+            self,
+            data=self.data[var_names],
+            means=self.means[var_names],
+            stds=self.stds[var_names],
         )
 
-    def map_data(
-        self, func: Callable[[xr.Dataset], xr.Dataset], *, suffix: str | None = None
-    ) -> Self:
-        """Map the function over just data in DataSource."""
-        if suffix is None:
-            suffix = func.__qualname__
-        data = func(self.data.copy())
-        return dataclasses.replace(self, name=f"{self.name}_{suffix}", data=data)
+    def map_data(self, func: Callable[[xr.Dataset], xr.Dataset]) -> Self:
+        """Apply a function to the data, not to the means and stds."""
+        return dataclasses.replace(self, data=func(self.data.copy()))
 
     def slice(self, time: "TimeConfig") -> Self:
         """Slice the data source to only include the specified time slice."""
@@ -183,284 +110,94 @@ class DataSource:
                 f"{data_time_max.strftime('%Y-%m-%d')}"
             )
 
-        data = self.data.sel(time=time.time_slice)
-        return dataclasses.replace(self, name=f"{time=}[{self.name}]", data=data)
+        return dataclasses.replace(self, data=self.data.sel(time=time.time_slice))
 
-    # TODO(jder): delete this once we've de-duplicated InferenceDataset with TorchTrainDataset
-    def normalize(self, fill_nan=True, fill_value=0.0) -> xr.Dataset:
-        """Normalize input data."""
-        norm = (self.data - self.means) / self.stds
-        if fill_nan:
-            norm = norm.fillna(fill_value)
-        return norm
-
-    # TODO(jder): delete this once we've de-duplicated InferenceDataset with TorchTrainDataset
-    def normalize_with(
-        self,
-        data: torch.Tensor,
-        variable_axis: int = 0,
-        fill_nan=True,
-        fill_value=0.0,
-    ) -> torch.Tensor:
-        """Normalize input data treated as torch Tensors."""
-        reshape_vars = [1] * data.ndim
-        reshape_vars[variable_axis] = -1
-
-        # TODO(alxmrs): Do we have to reshape twice?
-        if "lev" in self.means.dims:
-            means_np = (
-                conditional_rearrange(
-                    self.means,
-                    "(variable lev)=var",
-                    concat_dim="var",
-                )
-                .rename({"var": "variable"})
-                .to_numpy()
-                .reshape(-1)
-            )
-        else:
-            means_np = self.means.to_array().to_numpy().reshape(-1)
-        if "lev" in self.stds.dims:
-            stds_np = (
-                conditional_rearrange(
-                    self.stds,
-                    "(variable lev)=var",
-                    concat_dim="var",
-                )
-                .rename({"var": "variable"})
-                .to_numpy()
-                .reshape(-1)
-            )
-        else:
-            stds_np = self.stds.to_array().to_numpy().reshape(-1)
-
-        means = torch.from_numpy(means_np).reshape(reshape_vars)
-        stds = torch.from_numpy(stds_np).reshape(reshape_vars)
-
-        norm = (data - means) / stds
-        if fill_nan:
-            norm = norm.nan_to_num(nan=fill_value)
-        norm = norm.to(data.dtype)
-        return norm
-
-    @classmethod
-    def from_locations(
-        cls,
-        data_location: ResolvedLocation,
-        means_location: ResolvedLocation,
-        stds_location: ResolvedLocation,
-        *,
-        prognostic_var_names: PrognosticVarNames,
-        boundary_var_names: BoundaryVarNames,
-        static_data_vars: list[str] | None,
-        use_dask: bool,
-    ) -> Self:
-        chunks: dict[str, int] | None = {} if use_dask else None
-        data = data_location.open(chunks)
-        means = means_location.open(chunks)
-        stds = stds_location.open(chunks)
-
-        return cls.from_datasets(
-            data,
-            means,
-            stds,
-            prognostic_var_names=prognostic_var_names,
-            boundary_var_names=boundary_var_names,
-            static_data_vars=static_data_vars,
-            name=f"{data_location}-{use_dask}",
-        )
-
-    @classmethod
-    def from_datasets(
-        cls,
-        data: xr.Dataset,
-        means: xr.Dataset,
-        stds: xr.Dataset,
-        *,
-        prognostic_var_names: PrognosticVarNames,
-        boundary_var_names: BoundaryVarNames,
-        static_data_vars: list[str] | None = None,
-        name: str = "DataSource",
-    ) -> Self:
-        data, means, stds = validate_data(
-            data,
-            means,
-            stds,
-            boundary_var_names=boundary_var_names,
-            static_data_vars=static_data_vars,
-        )
-        masks = extract_wet_mask(data, prognostic_var_names)
-
-        return cls(
-            name=name,
-            data=data,
-            means=means,
-            stds=stds,
-            masks=masks,
-        )
+    def normalize(self) -> xr.Dataset:
+        """Normalized data with NaN (land) set to zero."""
+        return ((self.data - self.means) / self.stds).fillna(0.0)
 
 
 @dataclasses.dataclass
-class DataContainer:
-    source: DataSource
-    source_using_dask: DataSource
-    loader_version: LoaderVersion
-    supports_fork: bool
-    static_data: xr.Dataset | None = None
+class OceanData:
+    """A batch of raw states or forcing with what is needed to normalize and mask it.
 
-
-def conditional_rearrange(
-    data: xr.Dataset, pattern: str, except_dim="lev", concat_dim="variable"
-) -> xr.DataArray:
-    """Rearrange a Dataset using an einsum notation with and without a dimension.
-
-    When a dataset has variables with a mixture of dimensions and an einsum-like
-    rearrange is applied on that dataset, it's common that the pattern will combinate
-    one too many variables. Sometimes, it's desirable to apply the rearrange pattern
-    on two versions of the data: one including variables with that dimension and one
-    without, and then concatenate them along a new dimension.
-
-    For example, surface level boundary variables, which only occur at t0, should not be
-    combinatorially rearranged with depth variables that have multiple time steps. In
-    such a situation, this function can be used to apply a standard einsum rearrangement
-    to depth and surface variables, including and excluding variables who have a `time`
-    dimension, respectively.
-
-    This method is stable: even if it creates a new number of dimensions, it will
-    preserve the order of the variables in the original dataset.
-
-    Args:
-        data: The dataset to rearrange.
-        pattern: The einsum pattern to use for rearranging.
-        except_dim: The dimension to exclude from the pattern.
-        concat_dim: The dimension to concatenate along.
-
-    Returns:
-        The combined, rearranged dataset as a `xarray.DataArray`.
+    Attributes:
+        data: Raw values (batch, time, variable, lat, lon).
+        means: Mean of each variable.
+        stds: Standard deviation of each variable.
+        mask: True in the ocean, broadcastable to (variable, lat, lon).
     """
-    assert except_dim in pattern, f"{except_dim} must be in the pattern."
 
-    all_vars = list(data.keys())
+    data: torch.Tensor
+    means: torch.Tensor
+    stds: torch.Tensor
+    mask: torch.Tensor
 
-    vars_with_dim = [v for v in data if except_dim in data[v].dims]
-    vars_without_dim = [v for v in data if except_dim not in data[v].dims]
-
-    # Some of the `vars_without_dim` may need to appear before or behind `vars_with_dim`
-    # in the final data array. These lists help preserve the correct order of the vars,
-    # even after a rearrangement (i.e. merge to two or more dimensions).
-    back = [
-        v
-        for v in vars_without_dim
-        if all_vars.index(v) > all_vars.index(vars_with_dim[0])
-    ]
-    front = [
-        v
-        for v in vars_without_dim
-        if all_vars.index(v) < all_vars.index(vars_with_dim[-1])
-    ]
-
-    data_with_dim = (
-        data[vars_with_dim]
-        .to_array()
-        .einops.rearrange(pattern, dask="allowed")
-        .drop_vars(concat_dim, errors="ignore")
-    )
-    data_without_dim = (
-        data[vars_without_dim]
-        .to_array()
-        .einops.rearrange(pattern.replace(except_dim, ""), dask="allowed")
-        .drop_vars(concat_dim, errors="ignore")
-    )
-
-    da = xr.concat([data_with_dim, data_without_dim], dim=concat_dim)
-
-    n_front = len(front)  # e.g. n_front=2
-    n_center = data_with_dim.sizes[concat_dim]  # e.g. n_center=10
-    n_back = len(back)  # e.g. n_back=3
-
-    # In the `concat` above, we put all the `data_without_dim` vars at the end. Some of
-    # these need to be moved to the front, and the rest stays at the back. Here, we
-    # compute a list of indices that will sort the data in the correct order.
-    #
-    # e.g. with the example constants above, order would look like:
-    #  array([10, 11,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 12, 13, 14])
-    order = np.concatenate(
-        (
-            # Moves vars to the front
-            np.roll(np.arange((new_front := n_center + n_front)), n_front),
-            np.arange(new_front, new_front + n_back),  # rest of vars
+    @classmethod
+    def from_data_source(
+        cls, data: torch.Tensor, mask: torch.Tensor, src: DataSource
+    ) -> Self:
+        means, stds = (
+            torch.from_numpy(ds.to_dataarray().to_numpy().flatten())
+            for ds in (src.means, src.stds)
         )
-    )
-    order_da = xr.DataArray(order, dims=concat_dim)
+        return cls(data, means, stds, mask)
 
-    return da.sortby(order_da)
+    def with_time(self, time_range: slice) -> Self:
+        return dataclasses.replace(self, data=self.data[:, time_range])
 
+    def normalize_and_mask(self) -> torch.Tensor:
+        """Normalized values in the dtype of the data, zero on land."""
+        shape = (1, 1, -1, 1, 1)
+        norm = (self.data - self.means.view(shape)) / self.stds.view(shape)
+        norm = norm.nan_to_num(nan=0.0).to(self.data.dtype)
+        return torch.where(self.mask, norm, 0.0)
 
-def extract_wet_mask(
-    data: xr.Dataset, prognostic_var_names: PrognosticVarNames
-) -> Masks:
-    """A mask for where the oceans are. Water is wet."""
-    data_ = flatten_masks(data)
-    wet_mask = data_[MASK_VARS]
-    if "time" in wet_mask.dims:
-        wet_mask_np = wet_mask.isel(time=0).to_array().to_numpy()
-        wet_surface_mask_np = wet_mask[MASK_VARS[0]].isel(time=0).to_numpy()
-    else:
-        wet_mask_np = wet_mask.to_array().to_numpy()
-        wet_surface_mask_np = wet_mask[MASK_VARS[0]].to_numpy()
-
-    depth_ind = _parse_lev_from_output_var(prognostic_var_names)
-
-    wet_inp = torch.from_numpy(wet_mask_np[depth_ind])
-    wet_surface = torch.from_numpy(wet_surface_mask_np)
-    return Masks(wet_inp.bool(), wet_surface.bool())
-
-
-def _parse_lev_from_output_var(prognostic_var_names: PrognosticVarNames) -> list[int]:
-    """Parse the `lev` dimension from the output var names. Default: 0 for surface."""
-    depth_inds = []
-    for var_depth_i in prognostic_var_names:
-        # Examples: "so_18", "zos"
-        var_split = var_depth_i.split("_")
-        if len(var_split) == 1:
-            depth_inds.append(0)
-        else:
-            depth_inds.append(int(var_split[-1]))
-
-    return depth_inds
-
-
-def flatten_masks(data: xr.Dataset) -> xr.Dataset:
-    """Adds data_vars "mask_0"..."mask_18" with dimensions (y, x)."""
-    data_ = data.copy()
-    if MASK_VARS[0] not in data_.variables:
-        assert "wetmask" in data_.variables, (
-            "Wet mask cannot be constructed without "
-            "either the wetmask variable or the level-wise masks"
+    def to(self, device: torch.device) -> Self:
+        return dataclasses.replace(
+            self,
+            **{
+                field.name: getattr(self, field.name).to(device, non_blocking=True)
+                for field in dataclasses.fields(self)
+            },
         )
 
-        wet_mask = data_["wetmask"]
-        for i, lev in enumerate(DEPTH_I_LEVELS):
-            assert int(lev) == i, "Level indices must match the order of DEPTH_I_LEVELS"
-            data_[f"mask_{lev}"] = wet_mask.isel(lev=i)
 
-        data_ = data_.drop_vars("wetmask")
+def extract_wet_mask(data: xr.Dataset) -> Masks:
+    """Ocean masks per channel (by depth level) and at the surface (for the forcing)."""
+    by_level = data[MASK_VARS].to_array().to_numpy()
+    # "so_18" -> 18; "zos" -> 0
+    levels = [int((var.split("_") + ["0"])[1]) for var in PROGNOSTIC_VARS]
+    return Masks(torch.from_numpy(by_level[levels]), torch.from_numpy(by_level[0]))
 
-    return data_
+
+def with_lat_lon_coords(data: xr.Dataset) -> xr.Dataset:
+    """Use the names lat/lon instead of y/x for the 1-D coordinates."""
+    if "lat" in data.dims:
+        return data
+    unused = ["lat", "lon", "lat_b", "lon_b", "dayofyear"]
+    return data.drop_vars(unused, errors="ignore").rename({"x": "lon", "y": "lat"})
 
 
-def unflatten_masks(data: xr.Dataset) -> xr.Dataset:
-    """Adds a "wetmask" `xarray.DataArray` with dimensions (lev, y, x)."""
-    data_ = data.copy()
-    if "wetmask" not in data_.variables:
-        assert MASK_VARS[0] in data_.variables, "Wet mask must have masks as data vars!"
+def add_heat_flux_anomalies(
+    data: xr.Dataset, means: xr.Dataset, stds: xr.Dataset
+) -> tuple[xr.Dataset, xr.Dataset, xr.Dataset]:
+    """Add `hfds_anomalies` = hfds minus its mean for each day of the year.
 
-        wetmask = data_[MASK_VARS].to_array(dim="lev", name="wetmask")
-
-        data_["wetmask"] = wetmask.assign_coords(lev=data_.lev)
-        data_ = data_.drop_vars(MASK_VARS)
-
-    return data_
+    The climatology uses the whole record, so `data` must not be sliced in time before.
+    """
+    data, means, stds = data.copy(), means.copy(), stds.copy()
+    if "hfds_anomalies" not in data:
+        logger.info("Computing hfds_anomalies")
+        hfds = data["hfds"]
+        climatology = hfds.groupby("time.dayofyear").mean("time").compute()
+        day_of_year = hfds["time"].dt.dayofyear
+        anomalies = (hfds - climatology.sel(dayofyear=day_of_year)).compute()
+        data["hfds_anomalies"] = anomalies
+        data = data.drop_vars("dayofyear")
+        means["hfds_anomalies"] = data["hfds_anomalies"].mean().compute()
+        stds["hfds_anomalies"] = data["hfds_anomalies"].std().compute()
+    return data, means, stds
 
 
 def spherical_area_weights(data: xr.Dataset) -> Grid:
@@ -471,301 +208,106 @@ def spherical_area_weights(data: xr.Dataset) -> Grid:
     return weights
 
 
-def get_inference_steps(data_source: DataSource, hist: int = 1):
+def spherical_area(data: xr.Dataset) -> Grid:
     """
-    Get the number of inference/rollout steps for the given time configuration.
+    Compute real grid cell areas on a spherical Earth.
+
+    Uses the spherical geometry formula:
+    A = R² × Δλ × (sin(φ₂) - sin(φ₁))
+
+    where:
+    - R is Earth's radius (6371 km)
+    - Δλ is the longitude spacing in radians
+    - φ₁, φ₂ are the latitude bounds of the cell in radians
 
     Args:
-        data_source: The data source sliced to the inference time range
-        hist: How many additional history samples we get per step
+        data: Dataset containing lat/lon coordinates
 
     Returns:
-        num_steps: Total number of rolled-out inferences which fit into the time range
+        Grid cell areas in m²
     """
-    num_steps = data_source.data.time.size
+    R = 6371000  # Earth radius in meters
 
-    # Might have extra remaining days, so we remove them
-    mod = num_steps % (hist + 1)
-    num_steps = num_steps - mod
-    return num_steps
+    lats = data.lat.to_numpy()
+    lons = data.lon.to_numpy()
+
+    # Compute grid spacing (assuming uniform spacing)
+    dlat = np.abs(np.diff(lats).mean())
+    dlon = np.abs(np.diff(lons).mean())
+
+    # Convert to radians
+    dlat_rad = np.deg2rad(dlat)
+    dlon_rad = np.deg2rad(dlon)
+    lats_rad = np.deg2rad(lats)
+
+    # Compute cell areas: A = R² × dlon × (sin(lat + dlat/2) - sin(lat - dlat/2))
+    areas = np.zeros((len(lats), len(lons)))
+    for i, lat_rad in enumerate(lats_rad):
+        lat_north = lat_rad + dlat_rad / 2
+        lat_south = lat_rad - dlat_rad / 2
+        area = R**2 * dlon_rad * (np.sin(lat_north) - np.sin(lat_south))
+        areas[i, :] = area
+
+    return torch.from_numpy(areas)
+
+
+def get_inference_steps(data_source: DataSource) -> int:
+    """Number of states in the time range, rounded down to whole model steps."""
+    n_times = data_source.data.time.size
+    return n_times - n_times % (HIST + 1)
 
 
 def convert_tensor_out_to_dict(tensor_out: torch.Tensor) -> DictSingleChannelVar:
-    tensor_map = TensorMap.get_instance()
+    """Split (sample, time, variable, lat, lon) by variable; add the heat content."""
     assert tensor_out.ndim == 5
-    assert tensor_out.shape[2] == len(tensor_map.prognostic_var_names)
-    out_dict = {}
-    for i, var in enumerate(tensor_map.prognostic_var_names):
-        out_dict[var] = tensor_out[:, :, i]
+    assert tensor_out.shape[2] == len(PROGNOSTIC_VARS)
+    out_dict = {var: tensor_out[:, :, i] for i, var in enumerate(PROGNOSTIC_VARS)}
     out_dict.update(add_derived_variables(tensor_out))
     return out_dict
 
 
 def get_aggregator_dicts(
-    data: Prognostic | Input,
-    wet: torch.Tensor,
-    long_rollout: bool,
-    input_type: Literal["prognostic", "input"] = "prognostic",
-    num_prognostic_channels: int = 0,
-    hist: int = 1,
+    data: Prognostic | Input, wet: torch.Tensor, long_rollout: bool
 ) -> tuple[DictSingleChannelVar, DictSingleChannelVar]:
-    normalize = Normalize.get_instance()
-    # Remove boundary data if input
-    if input_type == "input":
-        data = data[:, :num_prognostic_channels]
+    """Split model states by variable, in normalized and in physical units.
 
-    # Separate history from channels
-    data_reshaped: SingleTimeSeriesOutput | BatchTimeSeriesOutput
+    Args:
+        data: Normalized states (n, 154, lat, lon); further channels are ignored.
+        wet: Ocean mask of one state; land becomes NaN.
+        long_rollout: True if n counts successive steps of one rollout, False if it
+            counts independent samples.
+
+    Returns:
+        Two dictionaries with entries (sample, time, lat, lon).
+    """
+    data = data[:, : (HIST + 1) * len(PROGNOSTIC_VARS)]
+    states: SingleTimeSeriesOutput | BatchTimeSeriesOutput
     if long_rollout:
-        # All batches are part of the same rollout during inference
-        data_reshaped = rearrange(
-            data, "n (hi c) h w -> (n hi) c h w", hi=hist + 1
-        ).unsqueeze(0)  # add artificial batch dim
+        states = rearrange(data, "n (hi c) h w -> 1 (n hi) c h w", hi=HIST + 1)
     else:
-        # Batches are independent rollouts during validation
-        data_reshaped = rearrange(data, "n (hi c) h w -> n hi c h w", hi=hist + 1)
-
-    # Get normalized dict
-    data_normalized = data_reshaped.clone()
-    data_normalized = torch.where(wet == 0, float("nan"), data_normalized)
-    data_dict = convert_tensor_out_to_dict(data_normalized)
-    # Unnormalize
-    data_unnorm = normalize.unnormalize_tensor_prognostic(
-        data_reshaped, fill_value=float("nan")
-    )
-    # Get unnormalized dict
-    data_unnorm_dict = convert_tensor_out_to_dict(data_unnorm)
-    return data_dict, data_unnorm_dict
+        states = rearrange(data, "n (hi c) h w -> n hi c h w", hi=HIST + 1)
+    normalized = torch.where(wet, states, float("nan"))
+    physical = Normalize.get_instance().unnormalize_tensor_prognostic(states)
+    return convert_tensor_out_to_dict(normalized), convert_tensor_out_to_dict(physical)
 
 
-def get_anomalies_vars(var_names: BoundaryVarNames) -> tuple[str, ...]:
-    """Get the variables that need to be computed for anomalies."""
-    return tuple([var for var in var_names if var.endswith("_anomalies")])
-
-
-def compute_anomalies(
-    data: xr.Dataset,
-    means: xr.Dataset,
-    stds: xr.Dataset,
-    anomalies_vars: tuple[str, ...],
-) -> tuple[xr.Dataset, xr.Dataset, xr.Dataset]:
-    """Compute anomalies for the given variables."""
-    for var in anomalies_vars:
-        base_var = var.replace("_anomalies", "")
-        if var not in data.variables and base_var in data.variables:
-            logger.info(f"Computing anomalies for {base_var}")
-            climatology = (
-                data[base_var].groupby("time.dayofyear").mean("time").compute()
-            )
-            # Remove the seasonal cycle (climatology) from the detrended data
-            day_of_year = data[base_var]["time"].dt.dayofyear
-            data[var] = (
-                data[base_var] - climatology.sel(dayofyear=day_of_year)
-            ).compute()
-            data = data.drop_vars(["dayofyear"])
-            means[var] = data[var].mean().compute()
-            stds[var] = data[var].std().compute()
-    return data, means, stds
-
-
-def with_level_index_vars(data: xr.Dataset) -> xr.Dataset:
-    """
-    Ensure variable names use a depth level index, not depth level value.
-    """
-    data_copy = data.copy()
-
-    for var in data.variables:
-        # OM4 data format has variables in the form: var_lev_{depthlevel}
-        # ex. so_lev_1040_0. We need to convert into var_{depthlevelidx}
-        var_str = str(var)
-        if "_lev_" in var_str:
-            var_split = var_str.split("_lev_")
-            var = var_split[0]
-            lev_in_depth = float(var_split[1].replace("_", "."))
-            lev_in_depth_idx = DEPTH_LEVELS.index(lev_in_depth)
-            data_copy = data_copy.rename({var_str: f"{var}_{lev_in_depth_idx!s}"})
-
-    return data_copy
-
-
-def with_lat_lon_coords(data: xr.Dataset) -> xr.Dataset:
-    """Standardize dataset coordinates; prefer "lat"/"lon" over "y"/"x"."""
-    data_copy = data.copy()
-    # OM4 data has coordinates we don't need
-    # We drop them and rename x, y dimensions to lon, lat
-    if "lat" not in data_copy.dims:
-        # Drop unnecessary coordinates and rename dimensions
-        data_copy = data_copy.drop_vars(
-            ["lat", "lon", "lat_b", "lon_b", "dayofyear"], errors="ignore"
-        ).rename({"x": "lon", "y": "lat"})
-
-    return data_copy
-
-
-def validate_data(
-    data: xr.Dataset,
-    means: xr.Dataset,
-    stds: xr.Dataset,
-    boundary_var_names: BoundaryVarNames,
-    static_data_vars: list[str] | None = None,
-) -> tuple[xr.Dataset, xr.Dataset, xr.Dataset]:
-    """Validate the data such that we have the correct format for training."""
-    is_compact = _is_compact(data, means, stds)
-    if static_data_vars is not None:
-        for var in static_data_vars:
-            assert var in data.variables, (
-                f"Static data variable {var} not found in data"
-            )
-            if "time" in data[var].dims:
-                data[var] = data[var].isel(time=0)
-
-    if is_compact:
-        data = with_lat_lon_coords(data)
-    else:
-        data = (
-            data.pipe(flatten_masks)
-            .pipe(with_level_index_vars)
-            .pipe(with_lat_lon_coords)
-        )
-
-        # Check if data variables are in the right format
-        # This check is to ensure we convert data to the correct format
-        means = with_level_index_vars(means)
-        stds = with_level_index_vars(stds)
-
-    # Check if any anomalies are needed to be computed
-    anomalies_vars = get_anomalies_vars(boundary_var_names)
-    out = (
-        compute_anomalies(data, means, stds, anomalies_vars)
-        if anomalies_vars
-        else (data, means, stds)
-    )
-
-    return out
-
-
-# TODO: Repetitive code. Refactor
 class Normalize(Multiton):
-    def _initialize(
-        self,
-        src: DataSource,
-        prognostic_var_names: PrognosticVarNames,
-        boundary_var_names: BoundaryVarNames,
-    ) -> None:
-        """Store normalization parameters and pre-compute numpy arrays."""
-        prognostic_src = src.filter(prognostic_var_names, prefix="prognostic")
-        boundary_src = src.filter(boundary_var_names, prefix="boundary")
-        self.prognostic_mean = prognostic_src.means
-        self.prognostic_std = prognostic_src.stds
-        self.boundary_mean = boundary_src.means
-        self.boundary_std = boundary_src.stds
+    """Converts normalized states back to physical units."""
+
+    def _initialize(self, src: DataSource) -> None:
+        prognostic = src.filter(PROGNOSTIC_VARS)
         self.wet_mask = src.masks.prognostic
-        self.wet_mask_surface = src.masks.boundary
-
-        # Pre-compute numpy arrays for faster access
-        self._prognostic_mean_np = (
-            self.prognostic_mean.to_array().to_numpy().reshape(-1)
-        )
-        self._prognostic_std_np = self.prognostic_std.to_array().to_numpy().reshape(-1)
-        self._boundary_mean_np = self.boundary_mean.to_array().to_numpy().reshape(-1)
-        self._boundary_std_np = self.boundary_std.to_array().to_numpy().reshape(-1)
-        self._wet_mask_np = self.wet_mask.numpy()
-
-    def _to_tensor(self, array: np.ndarray, device: torch.device) -> torch.Tensor:
-        """Convert numpy array to tensor on specified device."""
-        return torch.from_numpy(array).to(device)
-
-    def normalize_tensor_prognostic(
-        self, data: torch.Tensor, fill_nan=True, fill_value=0.0
-    ) -> torch.Tensor:
-        """Normalize prognostic tensor."""
-        tensor_mean = self._to_tensor(self._prognostic_mean_np, data.device)
-        tensor_std = self._to_tensor(self._prognostic_std_np, data.device)
-
-        expand_var_dim = [1] * data.ndim
-        expand_var_dim[-3] = -1
-        assert data.shape[-3] == self._prognostic_mean_np.shape[0]
-        tensor_mean = tensor_mean.reshape(expand_var_dim)
-        tensor_std = tensor_std.reshape(expand_var_dim)
-
-        norm = (data - tensor_mean) / tensor_std
-        if fill_nan:
-            norm = norm.nan_to_num(nan=fill_value)
-        norm = norm.to(data.dtype)
-        return norm
+        self._prognostic_mean_np = prognostic.means.to_array().to_numpy().reshape(-1)
+        self._prognostic_std_np = prognostic.stds.to_array().to_numpy().reshape(-1)
 
     def unnormalize_tensor_prognostic(
-        self, data: torch.Tensor, fill_value=float("nan")
+        self, data: torch.Tensor, fill_value: float = float("nan")
     ) -> torch.Tensor:
-        """Unnormalize prognostic tensor and apply fill value to land cells."""
-        tensor_mean = self._to_tensor(self._prognostic_mean_np, data.device)
-        tensor_std = self._to_tensor(self._prognostic_std_np, data.device)
-
-        expand_var_dim = [1] * data.ndim
-        expand_var_dim[-3] = -1
-        assert data.shape[-3] == self._prognostic_mean_np.shape[0]
-        tensor_mean = tensor_mean.reshape(expand_var_dim)
-        tensor_std = tensor_std.reshape(expand_var_dim)
-
-        unnorm = data * tensor_std + tensor_mean
-        unnorm = torch.where(self.wet_mask.to(data.device) == 0, fill_value, unnorm)
-        unnorm = unnorm.to(data.dtype)
-        return unnorm
-
-    def unnormalize_tensor_boundary(
-        self, data: torch.Tensor, fill_value=float("nan")
-    ) -> torch.Tensor:
-        """Unnormalize boundary tensor."""
-        tensor_mean = self._to_tensor(self._boundary_mean_np, data.device)
-        tensor_std = self._to_tensor(self._boundary_std_np, data.device)
-
-        expand_var_dim = [1] * data.ndim
-        expand_var_dim[-3] = -1
-        assert data.shape[-3] == self._boundary_mean_np.shape[0]
-        tensor_mean = tensor_mean.reshape(expand_var_dim)
-        tensor_std = tensor_std.reshape(expand_var_dim)
-
-        unnorm = data * tensor_std + tensor_mean
-        unnorm = torch.where(
-            self.wet_mask_surface.to(data.device) == 0, fill_value, unnorm
+        """Unnormalize (..., variable, lat, lon) and set land to `fill_value`."""
+        mean, std = (
+            torch.from_numpy(stat).to(data.device).view(-1, 1, 1)
+            for stat in (self._prognostic_mean_np, self._prognostic_std_np)
         )
-        unnorm = unnorm.to(data.dtype)
-        return unnorm
-
-
-@dataclasses.dataclass
-class LoadStats:
-    """Captures stats about loading a single TrainData object."""
-
-    load_time_seconds: float
-
-    @classmethod
-    def accumulated(cls, stats: list["LoadStats"]) -> "LoadStats":
-        """Accumulate the stats across multiple LoadStats objects in a batch."""
-        return cls(sum(s.load_time_seconds for s in stats))
-
-
-def compact_dataset(ds: xr.Dataset) -> xr.Dataset:
-    data = ds.copy()
-
-    var_groups = defaultdict(list)
-    for key in data.keys():
-        if "_lev_" in (k := str(key)):
-            base_name = k.split("_lev_")[0]
-            var_groups[base_name].append(k)
-
-    def _parse_level(x) -> float:
-        return float(x.split("_lev_")[1].replace("_", "."))
-
-    for base_var, vars_ in var_groups.items():
-        sorted_vars = sorted(vars_, key=_parse_level)
-        levels = [_parse_level(var) for var in sorted_vars]
-        if hasattr(data, "lev"):
-            levels = data.lev.values
-        da = xr.concat([data[var] for var in sorted_vars], dim="lev").assign_coords(
-            lev=("lev", levels)
-        )
-        data[base_var] = da
-        data = data.drop_vars(vars_)
-
-    return data
+        unnorm = data * std + mean
+        unnorm = torch.where(self.wet_mask.to(data.device), unnorm, fill_value)
+        return unnorm.to(data.dtype)

@@ -1,145 +1,90 @@
-import builtins
-import datetime
+import dataclasses
 import logging
 import os
 import random
-
-logger = logging.getLogger(__name__)
 
 import numpy as np
 import torch
 import torch.backends.cudnn as cudnn
 import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 
-from ocean_emulators.config import DistributedConfig
+logger = logging.getLogger(__name__)
 
 
-def set_seed(seed):
+@dataclasses.dataclass
+class DistributedConfig:
+    """This process's place in a multi-GPU run."""
+
+    rank: int
+    gpu: int
+    world_size: int
+
+
+def set_seed(seed: int) -> None:
     np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    torch.manual_seed(seed)  # also seeds CUDA
     random.seed(seed)
-    cudnn.benchmark = (
-        True  # False # Set to True for better performance but lose reproducibility
-    )
-    # cudnn.deterministic = True
-    # torch.use_deterministic_algorithms(True)
+    cudnn.benchmark = True  # faster, but runs are not bit-for-bit reproducible
 
 
-builtin_print = builtins.print
+def suppress_logging() -> None:
+    """Only log warnings and errors (for processes other than the main one)."""
+    root = logging.getLogger()
+    root.setLevel(logging.WARNING)
+    for handler in root.handlers:
+        handler.setLevel(logging.WARNING)
 
 
-def print(*args, **kwargs):
-    force = kwargs.pop("force", False)
-    force = force or (get_world_size() > 8)
-    if force:
-        now = datetime.datetime.now().time()
-        builtin_print(f"[{now}] ", end="")  # print with time stamp
-        builtin_print(*args, **kwargs)
+def is_distributed() -> bool:
+    return dist.is_available() and dist.is_initialized()
 
 
-def suppress_prints(is_master):
-    """This function disables printing when not in master process."""
-    if not is_master:
-        builtins.print = print
+def get_world_size() -> int:
+    return dist.get_world_size() if is_distributed() else 1
 
 
-def suppress_logging(is_master):
-    """Suppress logging for non-master processes."""
-    if not is_master:
-        # Get root logger
-        root = logging.getLogger()
-        root.setLevel(logging.WARNING)
-
-        # Also suppress any existing handlers on the root logger
-        for handler in root.handlers:
-            handler.setLevel(logging.WARNING)
+def is_main_process() -> bool:
+    return not is_distributed() or dist.get_rank() == 0
 
 
-def is_dist_avail_and_initialized():
-    if not dist.is_available():
-        return False
-    if not dist.is_initialized():
-        return False
-    return True
+def unwrap(model: torch.nn.Module):
+    """The model itself, without the DDP wrapper."""
+    return model.module if isinstance(model, DistributedDataParallel) else model
 
 
-def get_world_size():
-    if not is_dist_avail_and_initialized():
-        return 1
-    return dist.get_world_size()
-
-
-def get_rank():
-    if not is_dist_avail_and_initialized():
-        return 0
-    return dist.get_rank()
-
-
-def is_main_process():
-    return get_rank() == 0
+def started_by_torchrun() -> bool:
+    return "RANK" in os.environ
 
 
 def init_distributed_mode() -> DistributedConfig:
-    cfg = DistributedConfig()
-
-    if "RANK" in os.environ:
-        cfg.rank = int(os.environ["RANK"])
-        cfg.gpu = int(os.environ["LOCAL_RANK"])
-        cfg.world_size = int(os.environ["WORLD_SIZE"])
-        cfg.dist_url = "env://"
-    elif "SLURM_PROCID" in os.environ:
-        cfg.rank = int(os.environ["SLURM_PROCID"])
-        tasks_per_node = int(os.environ.get("SLURM_NTASKS_PER_NODE", 1))
-        if tasks_per_node < torch.cuda.device_count():
-            raise RuntimeError(
-                f"SLURM_NTASKS_PER_NODE is {tasks_per_node}, but this node has {torch.cuda.device_count()} GPUs; the remainder will be idle. "
-                "You probably want to allocate the same number of GPUs and tasks per node, or else use `torchrun` on a single node; please see CONTRIBUTING.md.",
-            )
-        elif tasks_per_node > torch.cuda.device_count():
-            raise RuntimeError(
-                f"SLURM_NTASKS_PER_NODE is {tasks_per_node}, but this node has {torch.cuda.device_count()} GPUs, so there aren't enough "
-                "GPUs for all the tasks. You probably want to allocate the same number of GPUs and tasks per node; please see CONTRIBUTING.md."
-            )
-        n_nodes = int(os.environ["SLURM_NNODES"])
-        cfg.world_size = tasks_per_node * n_nodes
-        cfg.gpu = cfg.rank % torch.cuda.device_count()
-
-        if "MASTER_ADDR" in os.environ and "MASTER_PORT" in os.environ:
-            cfg.dist_url = "env://"
-        else:
-            cfg.dist_url = "tcp://localhost:40000"
-    else:
-        raise RuntimeError(
-            "Distributed mode requires SLURM or RANK environment variables;"
-            " did you mean to use `torchrun`?"
-        )
-
-    cfg.dist_backend = "nccl"
-    torch.distributed.init_process_group(
-        backend=cfg.dist_backend,
-        init_method=cfg.dist_url,
-        world_size=cfg.world_size,
-        rank=cfg.rank,
-        device_id=cfg.gpu,
+    """Join the process group; the process must be started by `torchrun`."""
+    if not started_by_torchrun():
+        raise RuntimeError("Multi-GPU training must be started with torchrun")
+    cfg = DistributedConfig(
+        rank=int(os.environ["RANK"]),
+        gpu=int(os.environ["LOCAL_RANK"]),
+        world_size=int(os.environ["WORLD_SIZE"]),
     )
     torch.cuda.set_device(cfg.gpu)
-    logger.info(
-        f"| distributed init (rank {cfg.rank}), gpu {cfg.gpu}, "
-        f"world_size {cfg.world_size}, dist_url {cfg.dist_url}"
-    )
-    torch.distributed.barrier()
-    suppress_prints(cfg.rank == 0)
-    suppress_logging(cfg.rank == 0)
-
+    dist.init_process_group(backend="nccl", init_method="env://", device_id=cfg.gpu)
+    logger.info(f"Distributed: {cfg}")
+    dist.barrier()
+    if cfg.rank != 0:
+        suppress_logging()
     return cfg
 
 
-def all_reduce_mean(x):
-    world_size = get_world_size()
-    if world_size > 1:
+def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
+    """Sum over processes, in place."""
+    if get_world_size() > 1:
         dist.all_reduce(x)
-        x /= world_size
+    return x
 
+
+def all_reduce_mean(x: torch.Tensor) -> torch.Tensor:
+    """Mean over processes, in place."""
+    if get_world_size() > 1:
+        dist.all_reduce(x)
+        x /= get_world_size()
     return x

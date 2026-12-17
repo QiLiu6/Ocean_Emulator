@@ -8,16 +8,17 @@ import traceback
 import warnings
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 from torchinfo import summary
 
-logger = logging.getLogger(__name__)
+from ocean_emulators.utils.distributed import unwrap
 
 if TYPE_CHECKING:
-    from ocean_emulators.datasets import TrainDataLoader
+    from ocean_emulators.datasets import TrainData, TrainDataLoader
+
+logger = logging.getLogger(__name__)
 
 
 def handle_logging(debug: bool, output_dir: Path):
@@ -34,7 +35,6 @@ def handle_logging(debug: bool, output_dir: Path):
 
     # Add experiment log file handler
     experiment_log_path = output_dir / "experiment.log"
-    experiment_handler = logging.FileHandler(experiment_log_path)
     experiment_handler = logging.FileHandler(experiment_log_path)
     experiment_handler.setLevel(logging.INFO)  # Capture info and above
     experiment_handler.setFormatter(fmt)
@@ -129,7 +129,7 @@ class MetricLogger:
                 continue
             if isinstance(v, torch.Tensor):
                 v = v.item()
-            assert isinstance(v, (float, int))
+            assert isinstance(v, float | int)
             self.meters[k].update(v, n=n)
 
     def __getattr__(self, attr):
@@ -186,8 +186,7 @@ class MetricLogger:
         MB = 1024.0 * 1024.0
         for obj in data_loader:
             data_wait_time.update(time.perf_counter() - end)
-            if obj.load_stats is not None:
-                data_load_time.update(obj.load_stats.load_time_seconds)
+            data_load_time.update(obj.load_seconds)
             yield obj
             iter_time.update(time.perf_counter() - end)
             if i % print_freq == 0 or i == len(data_loader) - 1:
@@ -215,16 +214,32 @@ class MetricLogger:
         )
 
 
-def get_model_summary(model: torch.nn.Module, data: Any, debug: bool):
-    model_parameters = filter(lambda p: p.requires_grad, model.parameters())
-    params = sum([np.prod(p.size()) for p in model_parameters])
+class _ForwardOnce(torch.nn.Module):
+    """Makes `forward_once` the forward pass, so that torchinfo can trace it."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__()
+        self._model = unwrap(model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._model.forward_once(x)
+
+
+def get_model_summary(
+    model: torch.nn.Module, data: "TrainData | None", debug: bool
+) -> None:
+    """Log the layers; with `data`, run the model once to also log their sizes."""
+    params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"Number of parameters: {params}")
     depth = 10 if debug else 2
-    # we pass verbose = 0 because we log the summary ourselves
-    if data is not None:
-        logger.info(summary(model, input_data=[data], depth=depth, verbose=0))
-    else:
+    # verbose = 0 because we log the summary ourselves
+    if data is None:
         logger.info(summary(model, depth=depth, verbose=0))
+    else:
+        input_data = [data.get_initial_input()]
+        logger.info(
+            summary(_ForwardOnce(model), input_data=input_data, depth=depth, verbose=0)
+        )
 
 
 def elapsed(func=None, *, level: int = logging.INFO):

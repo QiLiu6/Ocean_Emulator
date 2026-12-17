@@ -2,6 +2,7 @@ import torch
 
 from ocean_emulators.aggregator.plotting import plot_paneled_data
 from ocean_emulators.aggregator.validate.sub_aggregator import ValidateSubAggregator
+from ocean_emulators.constants import HIST
 from ocean_emulators.utils.wandb import Metrics
 
 
@@ -25,20 +26,13 @@ class SnapshotAggregator(ValidateSubAggregator):
         ),
     }
 
-    def __init__(
-        self, metadata: dict[str, dict[str, str]] | None = None, hist: int = 0
-    ):
+    def __init__(self, metadata: dict[str, dict[str, str]]):
         """
         Args:
             metadata: Mapping of variable names their metadata that will
                 used in generating logged image captions.
-            hist: Number of history steps to include in the snapshot.
         """
-        if metadata is None:
-            metadata = {}
-        else:
-            self._metadata = metadata
-        self.hist = hist
+        self._metadata = metadata
 
     @torch.no_grad()
     def record_batch(
@@ -69,7 +63,7 @@ class SnapshotAggregator(ValidateSubAggregator):
         """
         time_dim = 1
         target_time = 0  # first output time step
-        input_time = self.hist  # last input time step
+        input_time = HIST  # last input time step
         image_logs = {}
         for name in self._gen_data.keys():
             # use first sample in batch

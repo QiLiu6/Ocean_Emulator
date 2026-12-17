@@ -1,385 +1,163 @@
 import logging
 import time
+from collections.abc import Sequence
 from concurrent.futures import wait
 from concurrent.futures.thread import ThreadPoolExecutor
-from typing import TypeAlias, final
 
 import numpy as np
 import torch
 import xarray as xr
 from einops import rearrange
-from jaxtyping import Float
-from torch.utils.data import Dataset
-from xarray_einstats.einops import rearrange as xr_rearrange  # noqa: F401
+from torch.utils.data import DataLoader, Dataset
 
 from ocean_emulators.constants import (
-    BoundaryVarNames,
+    BOUNDARY_VARS,
+    HIST,
+    PROGNOSTIC_VARS,
     Example,
-    GridMask,
     Input,
-    LoaderVersion,
     Prognostic,
     PrognosticMask,
-    PrognosticVarNames,
 )
-from ocean_emulators.utils.calendar import calendar_phase
-from ocean_emulators.utils.data import DataSource, LoadStats, conditional_rearrange
-from ocean_emulators.utils.device import get_device, using_gpu
+from ocean_emulators.utils.data import DataSource, OceanData
+from ocean_emulators.utils.device import using_gpu
 from ocean_emulators.utils.logging import elapsed
 
 logger = logging.getLogger(__name__)
 
+N_INPUT_TIMES = HIST + 1  # states in the input, and also in the output, of one step
+
+
+def _flatten_time(x: torch.Tensor) -> torch.Tensor:
+    """Make time-major channels: all variables of the first state, then the second."""
+    return rearrange(x, "batch time var lat lon -> batch (time var) lat lon")
+
 
 class InferenceDataset(Dataset):
-    """This class is used for inference rollouts.
+    """Initial condition, forcing and OM4 truth for a rollout.
 
-    It creates rolling indices to keep track of histories/past states.
-    For example,
-    Hist=0 ; 0->[0, 1]; 1->[1, 2]; 2->[2, 3]; 3->[3, 4]
-    Hist=1 ; 0->[[0, 1], [2, 3]]; 1->[[2, 3], [4, 5]];
-            2->[[4, 5], [6, 7]]; 3->[[6, 7], [8, 9]]
-    Hist=2 ; 0->[[0, 1, 2], [3, 4, 5]];
-            1->[[3, 4, 5], [6, 7, 8]];
-            2->[[6, 7, 8], [9, 10, 11]];
-            3->[[9, 10, 11], [12, 13, 14]]
+    Item k holds the input and target of model step k. Successive items do not overlap:
+        0 -> states [0, 1], [2, 3];  1 -> [2, 3], [4, 5];  2 -> [4, 5], [6, 7]; ...
     """
 
     @elapsed
-    def __init__(
-        self,
-        src: DataSource,
-        prognostic_var_names,
-        boundary_var_names,
-        hist,
-        normalize_before_mask,
-        masked_fill_value,
-        long_rollout,
-    ):
+    def __init__(self, src: DataSource):
         super().__init__()
-        self.device = get_device()
+        self._prognostic_src = src.filter(PROGNOSTIC_VARS)
+        self._boundary_src = src.filter(BOUNDARY_VARS)
+        self._times = src.data.time
 
-        self.hist = hist
-
-        self.num_prognostic_channels = (hist + 1) * len(prognostic_var_names)
-        data = src.data
-        self._prognostic_src = src.filter(prognostic_var_names, prefix="prognostic")
-        self._boundary_src = src.filter(boundary_var_names, prefix="boundary")
-        self._excluded_boundary_indices = [
-            i
-            for i, name in enumerate(boundary_var_names)
-            if name in src.forcing_revision_excluded
-        ]
-        self._times = data.time
-        # Some legacy/synthetic datasets use anonymous numeric time indices.
-        self._calendar_phases = (
-            calendar_phase(data.time.values)
-            if data.time.dtype.kind not in "biufc"
-            else None
+        n_times = src.data.time.size
+        self.size = (n_times - N_INPUT_TIMES) // N_INPUT_TIMES
+        if self.size < 1:
+            raise ValueError(f"{n_times} states are not enough for one model step")
+        logger.info(
+            f"Rollout uses input from {self._times.values[0]} "
+            f"and starts predicting at {self._times.values[N_INPUT_TIMES]}"
         )
-        self.normalize_before_mask = normalize_before_mask
-        self.masked_fill_value = masked_fill_value
 
-        time_indices = np.arange(data.time.size)
-        indices = xr.DataArray(
-            time_indices,
-            dims=["time"],
-            coords={"time": time_indices},
-        )
-        total_steps = 2 * self.hist + 1
-        rolling_indices = indices.rolling(
-            time=len(time_indices) - total_steps, center=False
-        ).construct("window_dim")
-        rolling_indices = rolling_indices.transpose("window_dim", "time").isel(
-            time=slice(len(time_indices) - total_steps - 1, None)
-        )  # Remove first few null indices
-        self.rolling_indices = rolling_indices.isel(
-            window_dim=slice(0, None, self.hist + 1)
-        )  # Skip indices based on history
-        self.rolling_indices = self.rolling_indices.astype(int)
-
-        if long_rollout:
-            logger.info(
-                f"Long rollout will use input at time {data.time.values[0]} and produce"
-                f" output at {data.time.values[self.hist + 1]}"
-            )
-
-        self.wet: PrognosticMask = src.masks.prognostic
-        self.wet_surface: GridMask = src.masks.boundary
-        self.size = len(self.rolling_indices)
-
+        self.wet = src.masks.prognostic
+        self.wet_surface = src.masks.boundary
         if using_gpu():
             self.wet = self.wet.pin_memory()
             self.wet_surface = self.wet_surface.pin_memory()
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.size
 
+    def _time_index(self, steps: int | slice, *, target: bool) -> xr.Variable:
+        """Time indices (step, time) of the inputs or targets of the given steps."""
+        if isinstance(steps, int):
+            if not 0 <= steps < self.size:
+                raise IndexError(f"Step {steps} out of range with size {self.size}")
+            steps = slice(steps, steps + 1)
+        first = N_INPUT_TIMES * np.arange(self.size)[steps, None]
+        offset = N_INPUT_TIMES if target else 0
+        return xr.Variable(
+            ["step", "time"], first + offset + np.arange(N_INPUT_TIMES)[None]
+        )
+
+    @staticmethod
+    def _load(src: DataSource, index: xr.Variable, wet: torch.Tensor) -> torch.Tensor:
+        """Read, normalize and mask (land = 0) the states at the given times."""
+        data = src.map_data(lambda ds: ds.isel(time=index)).normalize()
+        array = data.to_array().transpose("step", "time", "variable", "lat", "lon")
+        values = torch.from_numpy(array.to_numpy()).float()
+        return _flatten_time(torch.where(wet, values, 0.0))
+
     @property
-    def initial_prognostic(self):
-        x_index = self._get_x_index(0)
-        data_in = self._get_prognostic(x_index)
-        return data_in
+    def initial_prognostic(self) -> torch.Tensor:
+        index = self._time_index(0, target=False)
+        return self._load(self._prognostic_src, index, self.wet)
 
-    def inference_target(self, step: int | slice):
-        x_index = self._get_x_index(step)
-        label = self._get_label(x_index)
-        return label
+    def boundary(self, steps: int | slice) -> torch.Tensor:
+        """Normalized forcing at the input times of the given steps."""
+        index = self._time_index(steps, target=False)
+        return self._load(self._boundary_src, index, self.wet_surface)
 
-    def get_initial_input(self):
-        data = self.__getitem__(0)[0]
-        return data
+    def inference_target(self, steps: int | slice) -> torch.Tensor:
+        index = self._time_index(steps, target=True)
+        return self._load(self._prognostic_src, index, self.wet)
 
-    def get_target_time(self, start_step: int, num_steps: int):
-        x_index = self._get_x_index(start_step)
-        batch_index = x_index.values[0]
-        steps_predicted = len(batch_index) // 2
-        start_target_index = batch_index[steps_predicted]
+    def get_target_time(self, start_step: int, num_steps: int) -> xr.DataArray:
+        start = (start_step + 1) * N_INPUT_TIMES
+        return self._times.isel(time=slice(start, start + num_steps * N_INPUT_TIMES))
 
-        return self._times.isel(
-            time=slice(
-                start_target_index, start_target_index + num_steps * steps_predicted
-            )
+    def merge_prognostic_and_boundary(
+        self, prognostic: torch.Tensor, step: int
+    ) -> torch.Tensor:
+        """Full model input: the given states plus the forcing of this step."""
+        boundary = self.boundary(step).to(prognostic.device)
+        return torch.cat((prognostic, boundary), dim=1)
+
+    def __getitem__(self, step: int) -> Example:
+        states = self._load(
+            self._prognostic_src, self._time_index(step, target=False), self.wet
+        )
+        return (
+            self.merge_prognostic_and_boundary(states, step),
+            self.inference_target(step),
         )
 
-    def get_calendar_phase(self, step: int) -> torch.Tensor:
-        if self._calendar_phases is None:
-            raise ValueError(
-                "Calendar-conditioned models require dated time coordinates."
-            )
-        indices = self._get_x_index(step).values[:, self.hist]
-        return torch.from_numpy(self._calendar_phases[indices])
-
-    def merge_prognostic_and_boundary(self, prognostic: torch.Tensor, step: int):
-        x_index = self._get_x_index(step)
-        boundary = self._get_boundary(x_index).to(prognostic.device)
-        data = torch.cat((prognostic, boundary), dim=1)
-        return data
-
-    @elapsed(level=logging.DEBUG)
-    def __getitem__(self, idx):
-        x_index = self._get_x_index(idx)
-        data_in = self._get_prognostic(x_index)
-        data_in_boundary = self._get_boundary(x_index)
-        data_in = torch.cat((data_in, data_in_boundary), dim=1)
-        label = self._get_label(x_index)
-        return (data_in, label)
-
-    def _get_x_index(self, idx):
-        if isinstance(idx, slice):
-            if (
-                (idx.start is not None and idx.start < 0)
-                or (idx.stop is not None and idx.stop < 0)
-                or (idx.step is not None and idx.step < 0)
-            ):
-                raise IndexError("Sorry, negative indexing is not supported!")
-            if idx.step is None:
-                idx = slice(idx.start, idx.stop, 1)
-            if idx.start is None and idx.stop is None:
-                idx = slice(0, self.size, idx.step)
-            elif idx.start is None:
-                idx = slice(0, idx.stop, idx.step)
-            elif idx.stop is None:
-                idx = slice(idx.start, self.size, idx.step)
-        elif isinstance(idx, int):
-            if idx < 0:
-                raise IndexError("Sorry, negative indexing is not supported!")
-            elif idx >= self.size:
-                raise IndexError(f"Index {idx} out of range with size {self.size}")
-            idx = slice(idx, idx + 1, 1)
-
-        rolling_idx = self.rolling_indices.isel(window_dim=idx)
-        x_index = xr.Variable(["window_dim", "time"], rolling_idx)
-
-        return x_index
-
-    def _get_prognostic(self, x_index):
-        data_in_src = self._prognostic_src.map_data(
-            lambda ds: ds.isel(time=x_index).isel(time=slice(None, self.hist + 1))
-        )
-        if self.normalize_before_mask:
-            data_in_ds = data_in_src.normalize()
-        else:
-            data_in_ds = data_in_src.data
-
-        if "lev" in data_in_ds.dims:
-            data_in_np: np.ndarray = (
-                conditional_rearrange(
-                    data_in_ds,
-                    "window_dim time (variable lev)=var lat lon",
-                    concat_dim="var",
-                )
-                .rename({"var": "variable"})
-                .to_numpy()
-            )
-        else:
-            data_in_np = (
-                data_in_ds.to_array()
-                .transpose("window_dim", "time", "variable", "lat", "lon")
-                .to_numpy()
-            )
-        data_in: torch.Tensor = torch.from_numpy(data_in_np).float()
-        data_in = torch.where(self.wet, data_in, self.masked_fill_value)
-        if not self.normalize_before_mask:
-            data_in = self._prognostic_src.normalize_with(data_in, variable_axis=2)
-        data_in = rearrange(
-            data_in,
-            "window_dim time variable lat lon -> window_dim (time variable) lat lon",
-        )
-        return data_in
-
-    def _get_boundary(self, x_index):
-        """
-        This function returns the boundary condition for the current time step.
-
-        With hist > 0, the boundary condition considered is always the last step of
-        the input.
-        """
-        data_in_boundary_src = self._boundary_src.map_data(
-            lambda ds: ds.isel(time=x_index).isel(time=slice(None, self.hist + 1))
-        )
-        if self.normalize_before_mask:
-            data_in_boundary_ds = data_in_boundary_src.normalize()
-        else:
-            data_in_boundary_ds = data_in_boundary_src.data
-        data_in_boundary_np: np.ndarray = (
-            data_in_boundary_ds.to_array()
-            .transpose("window_dim", "time", "variable", "lat", "lon")
-            .to_numpy()
-        )
-        data_in_boundary: torch.Tensor = torch.from_numpy(data_in_boundary_np).float()
-        data_in_boundary = torch.where(
-            self.wet_surface, data_in_boundary, self.masked_fill_value
-        )
-        if not self.normalize_before_mask:
-            data_in_boundary = self._boundary_src.normalize_with(
-                data_in_boundary, variable_axis=2
-            )
-        if self._excluded_boundary_indices:
-            data_in_boundary[:, :, self._excluded_boundary_indices] = 0
-        data_in_boundary = rearrange(
-            data_in_boundary,
-            "window_dim time variable lat lon -> window_dim (time variable) lat lon",
-        )
-        return data_in_boundary
-
-    def _get_label(self, x_index):
-        label_src = self._prognostic_src.map_data(
-            lambda ds: ds.isel(time=x_index).isel(time=slice(self.hist + 1, None))
-        )
-        if self.normalize_before_mask:
-            label_ds = label_src.normalize()
-        else:
-            label_ds = label_src.data
-        if "lev" in label_ds.dims:
-            label_np: np.ndarray = (
-                conditional_rearrange(
-                    label_ds,
-                    "window_dim time (variable lev)=var lat lon",
-                    concat_dim="var",
-                )
-                .rename({"var": "variable"})
-                .to_numpy()
-            )
-        else:
-            label_np = (
-                label_ds.to_array()
-                .transpose("window_dim", "time", "variable", "lat", "lon")
-                .to_numpy()
-            )
-        label: torch.Tensor = torch.from_numpy(label_np).float()
-        label = torch.where(self.wet, label, self.masked_fill_value)
-        if not self.normalize_before_mask:
-            label = self._prognostic_src.normalize_with(label, variable_axis=2)
-        label = rearrange(
-            label,
-            "window_dim time variable lat lon -> window_dim (time variable) lat lon",
-        )
-        return label
-
-    def get_coords_dict(self):
-        return {
-            co: self._prognostic_src.data[co] for co in self._prognostic_src.data.coords
-        }
-
-
-class InferenceDatasets(Dataset):
-    def __init__(self, datasets: list[InferenceDataset], lengths: list[int]):
-        self.datasets = datasets
-        self.lengths = lengths
-
-    def __len__(self):
-        return len(self.datasets)
-
-    def __getitem__(self, idx):
-        return (self.datasets[idx], self.lengths[idx])
+    def get_coords_dict(self) -> dict:
+        data = self._prognostic_src.data
+        return {name: data[name] for name in data.coords}
 
 
 class RawTrainData:
-    def __init__(self, dataset_id: "TorchTrainDataset.Id"):
-        self.dataset_id: TorchTrainDataset.Id = dataset_id
-        self.raw_data: list[tuple[torch.Tensor, torch.Tensor]] = []
-        self.calendar_phases: list[torch.Tensor | None] = []
-        self.load_stats: LoadStats | None = None
+    """Unnormalized sample or batch: (states, forcing) at 4 times for every step."""
 
-    def insert(
-        self,
-        all_prognostic: torch.Tensor,
-        all_boundary: torch.Tensor,
-        phase: torch.Tensor | None = None,
-    ):
-        self.raw_data.append((all_prognostic, all_boundary))
-        self.calendar_phases.append(phase)
+    def __init__(self):
+        self.steps: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.load_seconds = 0.0
 
-    def to(self, device: torch.device):
-        self.calendar_phases = [
-            p.to(device, non_blocking=True) if p is not None else None
-            for p in self.calendar_phases
-        ]
-        self.raw_data = [
-            (
-                all_prognostic.to(device, non_blocking=True),
-                all_boundary.to(device, non_blocking=True),
-            )
-            for all_prognostic, all_boundary in self.raw_data
-        ]
-
-    def pin_memory(self):
-        self.calendar_phases = [
-            p.pin_memory() if p is not None else None for p in self.calendar_phases
-        ]
-        self.raw_data = [
-            (all_prognostic.pin_memory(), all_boundary.pin_memory())
-            for all_prognostic, all_boundary in self.raw_data
-        ]
+    def pin_memory(self) -> "RawTrainData":
+        self.steps = [(p.pin_memory(), b.pin_memory()) for p, b in self.steps]
         return self
 
 
+def collate_raw_train_data(samples: Sequence[RawTrainData]) -> RawTrainData:
+    batch = RawTrainData()
+    for parts in zip(*(sample.steps for sample in samples), strict=True):
+        prognostic, boundary = zip(*parts, strict=True)
+        batch.steps.append((torch.stack(prognostic), torch.stack(boundary)))
+    batch.load_seconds = sum(sample.load_seconds for sample in samples)
+    return batch
+
+
 class TrainData:
-    """A single batch of training data.
+    """A batch of training data: one (input, label) pair per rollout step.
 
-    A single batch contains multiple steps worth of `Example`s (i.e., input/output pairs). These steps are used during
-    autoregressive rollout in the training and inference process.
-
-    Constraint: The `Input` tensor is a combination of (flattened) prognostic variables (at all depth levels) and
-    boundary forcings. The top `num_prognostic_channels` number of channels must be prognostic variables whereas the
-    remaining bottom channels are boundary forcings.
+    The first 154 channels of an input are the two states, the last 8 the forcing.
     """
 
-    def __init__(self, num_prognostic_channels: int):
-        self.num_prognostic_channels = num_prognostic_channels
+    def __init__(self, label_mask: PrognosticMask):
+        self.label_mask = label_mask
         self.example_by_step: list[Example] = []
-        self.calendar_phases: list[torch.Tensor | None] = []
-        self.load_stats: LoadStats | None = None
+        self.load_seconds = 0.0
 
-    def append(
-        self, input_: Input, label: Prognostic, phase: torch.Tensor | None = None
-    ):
-        """Add another Example as a new step."""
+    def append(self, input_: Input, label: Prognostic) -> None:
         self.example_by_step.append((input_, label))
-        self.calendar_phases.append(phase)
-
-    def get_calendar_phase(self, step: int) -> torch.Tensor | None:
-        return self.calendar_phases[step]
 
     def get_initial_input(self) -> Input:
         return self.get_input(0)
@@ -390,388 +168,119 @@ class TrainData:
     def get_label(self, step: int) -> Prognostic:
         return self[step][1]
 
-    def merge_prognostic_and_boundary(self, prognostic: torch.Tensor, step: int):
-        input_ = self.get_input(step)
-        merged = input_.clone()
-        merged[:, : self.num_prognostic_channels] = prognostic
+    def merge_prognostic_and_boundary(
+        self, prognostic: torch.Tensor, step: int
+    ) -> torch.Tensor:
+        """The input of this step with its states replaced by predicted ones."""
+        merged = self.get_input(step).clone()
+        merged[:, : prognostic.shape[1]] = prognostic
         return merged
 
-    def values(self):
-        return self.example_by_step
-
     def __getitem__(self, step: int) -> Example:
-        """Converts index (step) into (data, label) tuple."""
         return self.example_by_step[step]
 
     def __len__(self) -> int:
         return len(self.example_by_step)
 
-    def __iter__(self):
-        return iter(range(len(self)))
 
-    def to(self, device: torch.device) -> None:
-        self.calendar_phases = [
-            p.to(device, non_blocking=True) if p is not None else None
-            for p in self.calendar_phases
-        ]
-        for step in self:
-            self.example_by_step[step] = (
-                self[step][0].to(device, non_blocking=True),
-                self[step][1].to(device, non_blocking=True),
-            )
+class TrainDataset(Dataset[RawTrainData]):
+    """Training and validation samples: every possible start time, `steps` model steps.
 
-    def pin_memory(self):
-        for step in self:
-            phase = self.calendar_phases[step]
-            if phase is not None:
-                self.calendar_phases[step] = phase.pin_memory()
-            self.example_by_step[step] = (
-                self[step][0].pin_memory(),
-                self[step][1].pin_memory(),
-            )
-        return self
-
-
-@final
-class TorchTrainDataset(Dataset[RawTrainData]):
+    Sample i, step k covers the 4 consecutive states i + 2k ... i + 2k + 3: two inputs
+    and two labels. Reading happens in worker processes (`__getitem__`); normalizing and
+    masking happen afterwards on the GPU (`to_train_data`).
     """
-    This class is used for training and validation.
-
-    It creates rolling indices to keep track of histories/past states. But different
-    from InferenceDataset, as it creates rolling indices based on stride. By default,
-    the sliding window / stride is 1.
-
-    We make use of TrainData class to store a single sample.
-
-    For example,
-    Hist=0 ; TD: step=0->[0, 1]; step=1->[1, 2]; step=2->[2, 3]; step=3->[3, 4]
-    Hist=1 ; TD: step=0->[[0, 1], [2, 3]]; step=1->[[2, 3], [4, 5]];
-            step=2->[[4, 5], [6, 7]]; step=3->[[6, 7], [8, 9]]
-    Hist=2 ; TD: step=0->[[0, 1, 2], [3, 4, 5]];
-            step=1->[[3, 4, 5], [6, 7, 8]];
-            step=2->[[6, 7, 8], [9, 10, 11]];
-            step=3->[[9, 10, 11], [12, 13, 14]]
-    """
-
-    Id: TypeAlias = str
-
-    FLAG = LoaderVersion.OM4_TORCH
 
     @elapsed
     def __init__(
-        self,
-        src: DataSource,
-        prognostic_var_names: PrognosticVarNames,
-        boundary_var_names: BoundaryVarNames,
-        hist: int,
-        steps: int,
-        normalize_before_mask: bool,
-        masked_fill_value: float,
-        stride: int = 1,
-        executor: ThreadPoolExecutor | None = None,
+        self, src: DataSource, steps: int, executor: ThreadPoolExecutor | None = None
     ):
         super().__init__()
-        self.id = f"{self.__class__.__name__}_{str(id(self))}"
-        self.device = get_device()
-
-        self.hist: int = hist
-        self.steps: int = steps
-        self.stride: int = stride
-        self.normalize_before_mask: bool = normalize_before_mask
-        self.masked_fill_value: float = masked_fill_value
+        self.steps = steps
         self._executor = executor
-        self._calendar_phases = (
-            calendar_phase(src.data.time.values)
-            if src.data.time.dtype.kind not in "biufc"
-            else None
-        )
-
-        self.num_prognostic_channels: int = (hist + 1) * len(prognostic_var_names)
-        data = src.data
-        self._prognostic_src = src.filter(prognostic_var_names, prefix="prognostic")
-        self._boundary_src = src.filter(boundary_var_names, prefix="boundary")
-
-        self._excluded_boundary_indices = [
-            i
-            for i, name in enumerate(boundary_var_names)
-            if name in src.forcing_revision_excluded
-        ]
-
-        # This class will be used only for training and validation
-        total_steps: int = 2 * self.hist + 2
-
-        # Calculate the number of windows
-        num_windows = data.time.size - (total_steps - 1) * self.stride
-
-        # Create base indices
-        indices = np.arange(num_windows)
-        indices_da = xr.DataArray(indices, dims=["window"])
-
-        # Create window dimension
-        window_dim = xr.DataArray(np.arange(total_steps), dims=["time"])
-
-        # Construct rolling indices
-        self.rolling_indices: Float[xr.DataArray, "window time"] = (
-            indices_da + stride * window_dim
-        )
-
-        self.wet: PrognosticMask = src.masks.prognostic.to(self.device)
-        self.wet_surface: GridMask = src.masks.boundary.to(self.device)
-
-        def flatten_to_device(means_or_stds: xr.Dataset) -> torch.Tensor:
-            if "lev" in means_or_stds.dims:
-                array = conditional_rearrange(
-                    means_or_stds,
-                    "(variable lev)=var",
-                    concat_dim="var",
-                ).rename({"var": "variable"})
-            else:
-                array = means_or_stds.to_dataarray()
-            return torch.from_numpy(array.to_numpy().flatten()).to(self.device)
-
-        self.prognostic_means = flatten_to_device(self._prognostic_src.means)
-        self.prognostic_stds = flatten_to_device(self._prognostic_src.stds)
-
-        self.boundary_means = flatten_to_device(self._boundary_src.means)
-        self.boundary_stds = flatten_to_device(self._boundary_src.stds)
-
-        self.size: int = (
-            data.time.size
-            - self.steps * (self.hist + 1) * self.stride
-            - self.hist * self.stride
-        )
+        self._prognostic_src = src.filter(PROGNOSTIC_VARS)
+        self._boundary_src = src.filter(BOUNDARY_VARS)
+        self._masks = src.masks
+        self.size = src.data.time.size - steps * N_INPUT_TIMES - HIST
 
     def __len__(self) -> int:
         return self.size
 
-    @elapsed(level=logging.DEBUG)
-    def __getitem__(self, idx: int):
+    def __getitem__(self, idx: int) -> RawTrainData:
+        if not 0 <= idx < self.size:
+            raise IndexError(f"Index {idx} out of range with size {self.size}")
         start_time = time.perf_counter()
-        TD = RawTrainData(self.id)
-
+        sample = RawTrainData()
         for step in range(self.steps):
-            x_index = self._get_x_index(idx, step)
-            prognostic_selected = self._prognostic_src.data.isel(time=x_index)
-            boundary_selected = self._boundary_src.data.isel(time=x_index)
-
+            first = idx + step * N_INPUT_TIMES
+            times = slice(first, first + 2 * N_INPUT_TIMES)
+            selected = [
+                src.data.isel(time=times)
+                for src in (self._prognostic_src, self._boundary_src)
+            ]
             if self._executor is not None:
-                concurrent_compute(
-                    prognostic_selected, boundary_selected, executor=self._executor
-                )
-
-            if "lev" in prognostic_selected.dims:
-                prognostic_all = torch.from_numpy(
-                    conditional_rearrange(
-                        prognostic_selected,
-                        "time (variable lev)=var lat lon",
-                        concat_dim="var",
-                    )
-                    .rename({"var": "variable"})
-                    .to_numpy()
-                    .astype(np.float32, copy=False)
-                )
-            else:
-                prognostic_all = torch.from_numpy(
-                    prognostic_selected.to_array()
+                load_in_threads(selected, self._executor)
+            prognostic, boundary = (
+                torch.from_numpy(
+                    ds.to_array()
                     .transpose("time", "variable", "lat", "lon")
                     .to_numpy()
                     .astype(np.float32, copy=False)
                 )
-            boundary = torch.from_numpy(
-                boundary_selected.to_array()
-                .transpose("time", "variable", "lat", "lon")
-                .to_numpy()
-                .astype(np.float32, copy=False)
+                for ds in selected
             )
+            sample.steps.append((prognostic, boundary))
+        sample.load_seconds = time.perf_counter() - start_time
+        return sample
 
-            phase = (
-                torch.tensor(self._calendar_phases[x_index.values[self.hist]])
-                if self._calendar_phases is not None
-                else None
+    def to_train_data(self, raw: RawTrainData, device: torch.device) -> TrainData:
+        """Move a collated batch to the device, then normalize, mask and flatten it."""
+        batch = TrainData(self._masks.prognostic_with_hist())
+        batch.load_seconds = raw.load_seconds
+        for raw_prognostic, raw_boundary in raw.steps:
+            prognostic = OceanData.from_data_source(
+                raw_prognostic, self._masks.prognostic, self._prognostic_src
+            ).to(device)
+            boundary = OceanData.from_data_source(
+                raw_boundary, self._masks.boundary, self._boundary_src
+            ).to(device)
+            past, future = slice(0, N_INPUT_TIMES), slice(N_INPUT_TIMES, None)
+            states, forcing, label = (
+                _flatten_time(data.normalize_and_mask())
+                for data in (
+                    prognostic.with_time(past),
+                    boundary.with_time(past),
+                    prognostic.with_time(future),
+                )
             )
-            TD.insert(prognostic_all, boundary, phase)
-        TD.load_stats = LoadStats(time.perf_counter() - start_time)
-
-        return TD
-
-    def to_train_data(self, raw_train_data: RawTrainData) -> TrainData:
-        train_data = TrainData(self.num_prognostic_channels)
-        for step, (prognostic_all, boundary_all) in enumerate(raw_train_data.raw_data):
-            input, label = self._get_input_and_label(
-                prognostic_all.to(device=self.device, non_blocking=True),
-                boundary_all.to(device=self.device, non_blocking=True),
-            )
-            phase = raw_train_data.calendar_phases[step]
-            train_data.append(
-                input, label, phase.to(self.device) if phase is not None else None
-            )
-        train_data.load_stats = raw_train_data.load_stats
-        return train_data
-
-    def _get_input_and_label(
-        self,
-        # time includes (self.hist + 1) past steps and the (label) future steps
-        prognostic_all: Float[torch.Tensor, "batch time variable lat lon"],
-        boundary_all: Float[torch.Tensor, "batch time variable lat lon"],
-    ) -> tuple[Input, Prognostic]:
-        # grab past steps and prep for model
-        total_input = self._prep_tensor_steps(
-            prognostic_all[:, : self.hist + 1, :, :, :],
-            boundary_all[:, : self.hist + 1, :, :, :],
-        )
-        # grab future steps, repeat as we do for input
-        label = self._prep_tensor_steps(prognostic_all[:, self.hist + 1 :, :, :, :])
-        return total_input, label
-
-    def _prep_tensor_steps(
-        self,
-        prognostic_steps: Float[torch.Tensor, "batch time variable lat lon"],
-        boundary_steps: Float[torch.Tensor, "batch time variable lat lon"]
-        | None = None,
-    ) -> Input:
-        """Prepare tensor steps by normalizing, masking and flattening dimensions."""
-
-        def normalize(
-            data: Float[torch.Tensor, "batch time var lat lon"],
-            means: Float[torch.Tensor, " var"],
-            stds: Float[torch.Tensor, " var"],
-            fill_nan: bool = True,
-            fill_value: float = 0.0,
-        ) -> Float[torch.Tensor, "batch time var lat lon"]:
-            """Normalize input data treated as torch Tensors."""
-            norm = (data - means.view(1, 1, -1, 1, 1)) / stds.view(1, 1, -1, 1, 1)
-            if fill_nan:
-                norm = norm.nan_to_num(nan=fill_value)
-            norm = norm.to(data.dtype)
-            return norm
-
-        # Normalize and mask tensors
-        def normalize_and_mask(
-            tensor: torch.Tensor,
-            means: torch.Tensor,
-            stds: torch.Tensor,
-            mask: torch.Tensor,
-        ) -> torch.Tensor:
-            if self.normalize_before_mask:
-                tensor = normalize(tensor, means, stds)
-            tensor = torch.where(mask, tensor, self.masked_fill_value)
-            if not self.normalize_before_mask:
-                tensor = normalize(tensor, means, stds)
-            return tensor
-
-        prognostic_steps = normalize_and_mask(
-            prognostic_steps,
-            self.prognostic_means,
-            self.prognostic_stds,
-            self.wet,
-        )
-        if boundary_steps is not None:
-            boundary_steps = normalize_and_mask(
-                boundary_steps,
-                self.boundary_means,
-                self.boundary_stds,
-                self.wet_surface,
-            )
-            if self._excluded_boundary_indices:
-                boundary_steps[:, :, self._excluded_boundary_indices] = 0
-
-        # Flatten time and variable dimensions
-        def flatten_dims(tensor: torch.Tensor) -> torch.Tensor:
-            return rearrange(
-                tensor, "batch time variable lat lon -> batch (time variable) lat lon"
-            )
-
-        prognostic_steps = flatten_dims(prognostic_steps)
-        if boundary_steps is not None:
-            boundary_steps = flatten_dims(boundary_steps)
-            return torch.cat((prognostic_steps, boundary_steps), dim=1)
-
-        return prognostic_steps
-
-    def _get_x_index(self, idx: int, step: int) -> xr.DataArray:
-        assert isinstance(idx, int)
-        if idx < 0:
-            raise IndexError("Sorry, negative indexing is not supported!")
-        if idx >= len(self):
-            raise IndexError("Index out of range")
-
-        window_index = idx + step * (self.hist + 1) * self.stride
-        return self.rolling_indices.isel(window=window_index, drop=True)
+            batch.append(torch.cat((states, forcing), dim=1), label)
+        return batch
 
 
-def concurrent_compute(
-    *datasets: xr.Dataset,
-    executor: ThreadPoolExecutor,
-) -> None:
-    def load_variable_data(var: xr.Variable) -> None:
-        var.load()
-
-    futures = []
-    for ds in datasets:
-        for var in ds.variables.values():
-            futures.append(executor.submit(load_variable_data, var))
-
-    wait(futures)
+def load_in_threads(datasets: list[xr.Dataset], executor: ThreadPoolExecutor) -> None:
+    """Read all variables in parallel; the data is one small file per variable and time."""
+    wait(
+        [executor.submit(var.load) for ds in datasets for var in ds.variables.values()]
+    )
 
 
-@final
 class TrainDataLoader:
-    """Wrapper around a torch DataLoader that handles GPU post-processing.
-
-    This class wraps a DataLoader[RawTrainData] and converts the raw data
-    to TrainData by applying GPU-based normalization and masking. This allows
-    the data loading process to handle I/O while the main process handles
-    GPU operations.
-
-    Since the data samples flow from one process to the other, we want to tie
-    them back to the dataset they came from which knows how to do that second
-    half once they're in the main process which has GPU access set up. To do that,
-    each data sample (which could come from a different dataset) has a dataset ID
-    -- `datasets` maps from those IDs to the original datasets.
-    """
+    """Iterates over a DataLoader and prepares each batch on the GPU."""
 
     def __init__(
         self,
-        dataloader: torch.utils.data.DataLoader[RawTrainData],
-        datasets: list[TorchTrainDataset],
+        dataloader: DataLoader[RawTrainData],
+        dataset: TrainDataset,
         device: torch.device,
     ):
         self._dataloader = dataloader
-        self._datasets = {dataset.id: dataset for dataset in datasets}
+        self._dataset = dataset
         self._device = device
+        self.sampler = dataloader.sampler
 
     def __iter__(self):
-        """Iterate over the dataloader, converting RawTrainData to TrainData."""
-        for raw_train_data in self._dataloader:
-            dataset = self._datasets[raw_train_data.dataset_id]
-            train_data = dataset.to_train_data(raw_train_data)
-            yield train_data
+        for raw in self._dataloader:
+            yield self._dataset.to_train_data(raw, self._device)
 
     def __len__(self) -> int:
         return len(self._dataloader)
-
-    def __getitem__(self, index: int) -> TrainData:
-        """Access a single item by index, converting RawTrainData to TrainData.
-
-        Note: This bypasses the DataLoader's sampling/batching and directly accesses
-        the underlying dataset for test purposes.
-        """
-        # Access the underlying dataset directly
-        raw_train_data = self._dataloader.dataset[index]
-        # Apply collate function to add batch dimension (expects a list)
-        collate_fn = self._dataloader.collate_fn
-        if collate_fn is not None:
-            raw_train_data = collate_fn([raw_train_data])
-        # Get the dataset that created this raw data
-        dataset = self._datasets[raw_train_data.dataset_id]
-        # Convert to TrainData
-        train_data = dataset.to_train_data(raw_train_data)
-        return train_data
-
-    @property
-    def dataset(self):
-        return self._dataloader.dataset
-
-    @property
-    def sampler(self):
-        return self._dataloader.sampler

@@ -1,0 +1,25 @@
+# Training of the released 1-degree residual model (4 GPUs, 70 epochs).
+experiment:
+  name: residual_1deg
+  base_output_dir: /scratch/ql2221/AI/Claude/Ocean_Emulator/runs
+  rand_seed: 15
+  wandb:
+    mode: online
+    entity: qiliu2221
+    project: Claude_Ocean_Emulator
+
+data:
+  data_root: /scratch/ql2221/AI/Claude/Ocean_Emulator/data/fomo_onedeg_window
+  num_workers: 2
+  concurrent_compute: true
+
+train_time: {start: 1975-01-03, end: 2013-10-05}
+val_time: {start: 2013-10-05, end: 2014-10-05}
+
+steps: 4            # model steps (10 days each) per training rollout
+epochs: 70
+batch_size: 8       # per GPU
+learning_rate: 6.0e-4
+ema_decay: 0.999
+save_freq: 5
+preemptible: true   # continue from saved_nets/ckpt.pt if it exists

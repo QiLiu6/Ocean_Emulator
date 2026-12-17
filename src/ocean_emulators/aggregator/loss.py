@@ -1,6 +1,11 @@
+"""Training loss by depth, variable and channel.
+
+The loss has 154 channels (two predicted states); these numbers use the first state.
+"""
+
 import torch
 
-from ocean_emulators.constants import TensorMap
+from ocean_emulators.constants import PROGNOSTIC_VARS, TensorMap
 
 
 def get_depth_loss_dict(
@@ -28,22 +33,9 @@ def get_variable_loss_dict(
 
 
 def get_channel_loss_dict(
-    label: str, loss_per_channel: torch.Tensor, loss_name: str = "loss"
+    label: str, loss_per_channel: torch.Tensor
 ) -> dict[str, torch.Tensor]:
-    return get_channel_dict(label, loss_name, loss_per_channel)
-
-
-def get_channel_loss_scale_dict(
-    label: str, loss_scale_per_channel: torch.Tensor
-) -> dict[str, torch.Tensor]:
-    return get_channel_dict(label, "loss_scale", loss_scale_per_channel)
-
-
-def get_channel_dict(
-    prefix: str, measure: str, per_channel: torch.Tensor
-) -> dict[str, torch.Tensor]:
-    tensor_map = TensorMap.get_instance()
-    metrics = {}
-    for i, channel in enumerate(tensor_map.prognostic_var_names):
-        metrics[f"{prefix}/{measure}/channel/{channel}_{measure}"] = per_channel[i]
-    return metrics
+    return {
+        f"{label}/loss/channel/{channel}_loss": loss_per_channel[i]
+        for i, channel in enumerate(PROGNOSTIC_VARS)
+    }

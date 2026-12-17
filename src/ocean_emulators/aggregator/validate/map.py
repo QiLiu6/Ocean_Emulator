@@ -2,6 +2,7 @@ import torch
 
 from ocean_emulators.aggregator.plotting import plot_paneled_data
 from ocean_emulators.aggregator.validate.sub_aggregator import ValidateSubAggregator
+from ocean_emulators.constants import HIST
 from ocean_emulators.utils.distributed import all_reduce_mean
 
 
@@ -20,23 +21,16 @@ class MapAggregator(ValidateSubAggregator):
         ),
     }
 
-    def __init__(
-        self, metadata: dict[str, dict[str, str]] | None = None, hist: int = 0
-    ):
+    def __init__(self, metadata: dict[str, dict[str, str]]):
         """
         Args:
             metadata: Mapping of variable names their metadata that will
                 used in generating logged image captions.
-            hist: Number of history steps to include in the snapshot.
         """
-        if metadata is None:
-            metadata = {}
-        else:
-            self._metadata = metadata
+        self._metadata = metadata
         self._n_batches = 0
         self._target_data: dict[str, torch.Tensor] = {}
         self._gen_data: dict[str, torch.Tensor] = {}
-        self.hist = hist
 
     @torch.no_grad()
     def record_batch(
@@ -71,7 +65,7 @@ class MapAggregator(ValidateSubAggregator):
             label: Label to prepend to all log keys.
         """
         time_dim = 0
-        target_time = self.hist  # Use latest time step
+        target_time = HIST  # Use latest time step
         image_logs = {}
         sorted_names = sorted(list(self._gen_data.keys()))
         for name in sorted_names:

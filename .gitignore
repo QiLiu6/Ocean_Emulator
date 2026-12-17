@@ -1,84 +1,21 @@
-# Python
-__pycache__
-*.py[cod]
+__pycache__/
 *.egg-info/
-build/
-dist/
 .venv/
-*.env
-
-# Tool caches
-.mypy_cache
+.mypy_cache/
 .pytest_cache/
 .ruff_cache/
-.pytype/
-.cache
-.benchmarks/
-.hypothesis/
-.coverage
-htmlcov/
-.ipynb_checkpoints
-.data_cache/
-
-# Editors and OS
+.ipynb_checkpoints/
 .DS_Store
-.idea
+.idea/
 .vscode/
-*.swp
 
-# Agent and assistant scratch space
-.claude/
-.codex_tmp/
-.local-work/
-
-# Secrets
-token.txt
-
-# Generated config schemas
-configs/schemas/
-
-# Training and evaluation outputs
-.LOCAL
-wandb
-saved_nets
-Preds
-outputs
-save_data
-save_data_tensor
-train
-train_3D
-train_recunet
-train_swin
-train_unet
-train_unet_old
-profile-logs/
-
-# Model checkpoints and array data: keep these on scratch, not in git
+# Outputs belong on scratch, not in git
+wandb/
+runs/
+*.zarr/
 *.pt
-*.pth
-*.ckpt
-*.npy
 *.npz
 *.nc
-*.zarr/
-
-# Job and scheduler logs
-jobs
-job_*
-.out
-*.out
-*.err
 *.log
-viz_jupyter/slurm_logs/
-
-# Media
+*.out
 *.mp4
-*.gif
-videos
-
-# Scratch
-temp
-notebooks/temp
-old_files
-download-beaker.sh
-/playpen

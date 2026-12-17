@@ -1,8 +1,5 @@
-import enum
 import logging
 from typing import TypeAlias
-
-logger = logging.getLogger(__name__)
 
 import torch
 import xarray as xr
@@ -10,6 +7,8 @@ from jaxtyping import Bool, Float
 from torch import Tensor
 
 from ocean_emulators.utils.multiton import Multiton
+
+logger = logging.getLogger(__name__)
 
 # Common Type Aliases
 # See "Existing jaxtyping annotations" section of
@@ -43,11 +42,8 @@ HistBatched = Float[Tensor, "batch_hist prognostic_vars lat lon"]
 HistChanneled = Float[Tensor, "batch hist_prognostic_vars lat lon"]
 
 
-MAX_TRAIN_MODEL_STEPS_FORWARD = 200
-
-# Experiment prognostic and boundary variables
-# Assumption that all 3D variables are appended with depth_i_levels
-# and all 2D variables do not have any digits / underscores in their names
+# Extra past states per model step: the model maps 2 states to the next 2.
+HIST = 1
 
 # These represent depth centers
 DEPTH_LEVELS = [
@@ -95,74 +91,20 @@ DEPTH_THICKNESS = [
     1000.0,
 ]
 
-DEPTH_I_LEVELS = [
-    "0",
-    "1",
-    "2",
-    "3",
-    "4",
-    "5",
-    "6",
-    "7",
-    "8",
-    "9",
-    "10",
-    "11",
-    "12",
-    "13",
-    "14",
-    "15",
-    "16",
-    "17",
-    "18",
-]
-
-MASK_VARS = [
-    "mask_0",
-    "mask_1",
-    "mask_2",
-    "mask_3",
-    "mask_4",
-    "mask_5",
-    "mask_6",
-    "mask_7",
-    "mask_8",
-    "mask_9",
-    "mask_10",
-    "mask_11",
-    "mask_12",
-    "mask_13",
-    "mask_14",
-    "mask_15",
-    "mask_16",
-    "mask_17",
-    "mask_18",
-]
+N_LEVELS = len(DEPTH_LEVELS)
+DEPTH_I_LEVELS = [str(i) for i in range(N_LEVELS)]
+MASK_VARS = [f"mask_{i}" for i in range(N_LEVELS)]
 
 RHO_0 = 1035.0  # DENSITY_OF_WATER_CM4 kg/m^3
 CP_SW = 3992.0  # SPECIFIC_HEAT_OF_WATER_CM4 J/kg/K
-SECONDS_PER_TIME_STEP = 5 * 24 * 60 * 60  # 5 day average
 
 PrognosticVarNames = list[str]
-PROGNOSTIC_VARS: dict[str, PrognosticVarNames] = {
-    "thetao_1": [f"thetao_{DEPTH_I_LEVELS[0]}"],
-    "thermo_dynamic_5": [
-        k + str(j) for k in ["uo_", "vo_", "thetao_", "so_"] for j in DEPTH_I_LEVELS[:5]
-    ]
-    + ["zos"],
-    "thermo_dynamic_all": [
-        k + str(j) for k in ["uo_", "vo_", "thetao_", "so_"] for j in DEPTH_I_LEVELS
-    ]
-    + ["zos"],
-    "thermo_all": [k + str(j) for k in ["thetao_", "so_"] for j in DEPTH_I_LEVELS]
-    + ["zos"],
-}
 BoundaryVarNames = list[str]
-BOUNDARY_VARS: dict[str, BoundaryVarNames] = {
-    "hfds": ["hfds"],
-    "tau_hfds": ["tauuo", "tauvo", "hfds"],
-    "tau_hfds_hfds_anom": ["tauuo", "tauvo", "hfds", "hfds_anomalies"],
-}
+# Channel order of one ocean state (77 channels) and of the forcing (4 channels)
+PROGNOSTIC_VARS: PrognosticVarNames = [
+    f"{var}_{level}" for var in ["uo", "vo", "thetao", "so"] for level in DEPTH_I_LEVELS
+] + ["zos"]
+BOUNDARY_VARS: BoundaryVarNames = ["tauuo", "tauvo", "hfds", "hfds_anomalies"]
 
 DEFAULT_METADATA = {
     "thetao": {
@@ -184,10 +126,6 @@ DEFAULT_METADATA = {
     "zos": {
         "long_name": "Sea surface height above geoid",
         "units": "m",
-    },
-    "tos": {
-        "long_name": "Sea surface temperature",
-        "units": r"\degree C",
     },
     "tauuo": {
         "long_name": "Surface Downward X Stress",
@@ -232,91 +170,23 @@ def construct_metadata(data: xr.Dataset) -> dict[str, dict[str, str]]:
     return metadata
 
 
-class LoaderVersion(enum.Enum):
-    OM4_TORCH = "om4-torch"
-
-
-# TODO(#95): See if this can be removed and replaced.
 class TensorMap(Multiton):
-    def _initialize(self, prognostic_vars_key: str, boundary_vars_key: str):
-        """
-        Maps input variables / depth levels to their indices in the input tensor.
+    """Maps variable names and depth levels to channel indices of one state."""
 
-        VAR_3D_IDX maps the input variables to their indices in the input tensor
-        DP_3D_IDX maps the depth levels to their indices in the input tensor
-        """
-        self.prognostic_vars_key = prognostic_vars_key
-        self.VAR_3D_IDX: dict[str, torch.Tensor] = {}
-        self.DP_3D_IDX: dict[str, torch.Tensor] = {}
+    def _initialize(self):
+        self.DEPTH_SET = DEPTH_I_LEVELS
+        self.VAR_SET = list(dict.fromkeys(v.split("_")[0] for v in PROGNOSTIC_VARS))
+        self.dz = torch.tensor(DEPTH_THICKNESS)
 
-        self.INPT_BOUNDARY_IDX: dict[str, torch.Tensor] = {}
-        self.VAR_SET_2D = []
-        self.VAR_SET_3D = []
-        for out in PROGNOSTIC_VARS[prognostic_vars_key]:
-            var_split = out.split("_")
-            if len(var_split) == 1:
-                self.VAR_SET_2D.append(var_split[0])
-            else:
-                self.VAR_SET_3D.append(var_split[0])
+        def indices(match) -> torch.Tensor:
+            channels = [i for i, v in enumerate(PROGNOSTIC_VARS) if match(v)]
+            return torch.tensor(channels, dtype=torch.int32)
 
-        # Consistent order of variables
-        self.VAR_SET = list(
-            dict.fromkeys(
-                [out.split("_")[0] for out in PROGNOSTIC_VARS[prognostic_vars_key]]
-            )
-        )
-
-        levels_str = prognostic_vars_key.split("_")[-1]
-        if "all" in levels_str:
-            levels = 19
-        else:
-            levels = int(levels_str)
-
-        self.DEPTH_SET = DEPTH_I_LEVELS[:levels]
-        self.prognostic_var_names = PROGNOSTIC_VARS[prognostic_vars_key]
-        self.boundary_var_names = BOUNDARY_VARS[boundary_vars_key]
-        self.dz = torch.tensor(DEPTH_THICKNESS[:levels])
-
-        self._populate_var_3d_idx()
-        self._populate_dp_3d_idx()
-        self._populate_boundary_idx()
-
-    def _populate_var_3d_idx(self):
-        for kt in self.VAR_SET:
-            self.VAR_3D_IDX[kt] = torch.tensor([])
-            for i, k in enumerate(self.prognostic_var_names):
-                if kt in k:
-                    self.VAR_3D_IDX[kt] = torch.cat(
-                        [self.VAR_3D_IDX[kt], torch.tensor([i])]
-                    )
-            self.VAR_3D_IDX[kt] = self.VAR_3D_IDX[kt].to(torch.int32)
-
-    def _populate_dp_3d_idx(self):
-        for d in self.DEPTH_SET:
-            self.DP_3D_IDX[d] = torch.tensor([])
-            for i, k in enumerate(self.prognostic_var_names):
-                k_split = k.split("_")
-                if len(k_split) == 1:
-                    continue
-                elif d == k_split[-1]:
-                    self.DP_3D_IDX[d] = torch.cat(
-                        [self.DP_3D_IDX[d], torch.tensor([i])]
-                    )
-            self.DP_3D_IDX[d] = self.DP_3D_IDX[d].to(torch.int32)
-
-        self.DP_3D_IDX[self.DEPTH_SET[0]] = torch.cat(
-            [
-                self.DP_3D_IDX[self.DEPTH_SET[0]],
-                torch.tensor([self.VAR_3D_IDX[var_2D] for var_2D in self.VAR_SET_2D]),
-            ]
-        )
-
-    def _populate_boundary_idx(self):
-        """
-        Populates the indices of the boundary variables in the input tensor.
-
-        We assume the indices INPT_BOUNDARY_IDX will be used after the boundary
-        condition is extracted from the input tensor
-        """
-        for i, k in enumerate(self.boundary_var_names):
-            self.INPT_BOUNDARY_IDX[k] = torch.tensor([i])
+        self.VAR_3D_IDX: dict[str, torch.Tensor] = {
+            var: indices(lambda v: v.split("_")[0] == var) for var in self.VAR_SET
+        }
+        # Surface-only variables (zos) count as level 0
+        self.DP_3D_IDX: dict[str, torch.Tensor] = {
+            level: indices(lambda v: (v.split("_") + ["0"])[1] == level)
+            for level in self.DEPTH_SET
+        }

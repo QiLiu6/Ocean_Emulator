@@ -32,8 +32,6 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
-from ocean_emulators.models.base import BaseModel
-
 
 class EMATracker:
     """
@@ -82,28 +80,7 @@ class EMATracker:
         # And make ourselves agnostic to module vs not
         return name.removeprefix("module.").replace(".", "")
 
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, EMATracker):
-            return False
-
-        def all_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
-            return torch.all(a == b).item()  # type: ignore
-
-        return (
-            all_equal(self.decay, other.decay)
-            and all_equal(self.num_updates, other.num_updates)
-            and self._faster_decay_at_start == other._faster_decay_at_start
-            and all(
-                all_equal(self._ema_params[k], other._ema_params[k])
-                for k in self._ema_params
-            )
-            and all(
-                all_equal(a, b)
-                for a, b in zip(self._stored_params, other._stored_params, strict=True)
-            )
-        )
-
-    def __call__(self, model: BaseModel | nn.parallel.DistributedDataParallel):
+    def __call__(self, model: nn.Module):
         """
         Update the moving average of the parameters.
 
@@ -142,7 +119,7 @@ class EMATracker:
                         "but it does not"
                     )
 
-    def copy_to(self, model: BaseModel | nn.parallel.DistributedDataParallel):
+    def copy_to(self, model: nn.Module):
         """
         Copy the averaged parameters to the model, overwriting its values.
         """
