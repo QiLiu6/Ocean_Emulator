@@ -146,7 +146,13 @@ class Trainer:
     def _make_loader(
         self, period: TimeConfig, steps: int, *, train: bool
     ) -> TrainDataLoader:
-        dataset = TrainDataset(self.src.slice(period), steps, self.executor)
+        dataset = TrainDataset(
+            self.src.slice(period),
+            steps,
+            self.executor,
+            forcing=self.cfg.data.forcing,
+            seed=self.cfg.experiment.rand_seed,
+        )
         sampler: DistributedSampler | RandomSampler
         if self.distributed is not None:
             sampler = DistributedSampler(dataset, shuffle=train)
@@ -177,6 +183,8 @@ class Trainer:
             for loader in (self.train_loader, self.val_loader):
                 if isinstance(loader.sampler, DistributedSampler):
                     loader.sampler.set_epoch(epoch)
+            # New noise forcing in each epoch for training; validation keeps the same
+            self.train_loader.dataset.set_epoch(epoch)
 
             epoch_start = time.perf_counter()
             train_stats = self.train_one_epoch(epoch)

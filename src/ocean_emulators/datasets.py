@@ -189,11 +189,22 @@ class TrainDataset(Dataset[RawTrainData]):
     Sample i, step k covers the 4 consecutive states i + 2k ... i + 2k + 3: two inputs
     and two labels. Reading happens in worker processes (`__getitem__`); normalizing and
     masking happen afterwards on the GPU (`to_train_data`).
+
+    With `forcing=False` the forcing is not read: it is replaced by noise that is N(0, 1)
+    after normalization. The noise is given in physical units (mean + std * z), so the
+    usual normalizing and masking turn it back into z, with zero on land. It depends only
+    on (seed, epoch, sample, step), not on the process or worker that loads the sample.
     """
 
     @elapsed
     def __init__(
-        self, src: DataSource, steps: int, executor: ThreadPoolExecutor | None = None
+        self,
+        src: DataSource,
+        steps: int,
+        executor: ThreadPoolExecutor | None = None,
+        *,
+        forcing: bool = True,
+        seed: int = 0,
     ):
         super().__init__()
         self.steps = steps
@@ -203,8 +214,31 @@ class TrainDataset(Dataset[RawTrainData]):
         self._masks = src.masks
         self.size = src.data.time.size - steps * N_INPUT_TIMES - HIST
 
+        self.forcing = forcing
+        self.seed = seed
+        self.epoch = 0
+        means, stds = (
+            ds.to_dataarray().to_numpy().astype(np.float64).reshape(1, -1, 1, 1)
+            for ds in (self._boundary_src.means, self._boundary_src.stds)
+        )
+        sizes = self._boundary_src.data.sizes
+        self._noise_shape = (2 * N_INPUT_TIMES, len(BOUNDARY_VARS))
+        self._noise_shape += (sizes["lat"], sizes["lon"])
+        self._forcing_mean, self._forcing_std = means, stds
+
+    def set_epoch(self, epoch: int) -> None:
+        """Draw new noise forcing in each epoch (no effect when the forcing is read)."""
+        self.epoch = epoch
+
     def __len__(self) -> int:
         return self.size
+
+    def _noise_forcing(self, idx: int, step: int) -> torch.Tensor:
+        """Raw forcing whose normalized values are N(0, 1): (time, variable, lat, lon)."""
+        rng = np.random.default_rng((self.seed, self.epoch, idx, step))
+        z = rng.standard_normal(self._noise_shape)
+        raw = self._forcing_mean + self._forcing_std * z
+        return torch.from_numpy(raw.astype(np.float32))
 
     def __getitem__(self, idx: int) -> RawTrainData:
         if not 0 <= idx < self.size:
@@ -214,13 +248,13 @@ class TrainDataset(Dataset[RawTrainData]):
         for step in range(self.steps):
             first = idx + step * N_INPUT_TIMES
             times = slice(first, first + 2 * N_INPUT_TIMES)
-            selected = [
-                src.data.isel(time=times)
-                for src in (self._prognostic_src, self._boundary_src)
-            ]
+            sources = [self._prognostic_src]
+            if self.forcing:
+                sources.append(self._boundary_src)
+            selected = [src.data.isel(time=times) for src in sources]
             if self._executor is not None:
                 load_in_threads(selected, self._executor)
-            prognostic, boundary = (
+            arrays = [
                 torch.from_numpy(
                     ds.to_array()
                     .transpose("time", "variable", "lat", "lon")
@@ -228,7 +262,10 @@ class TrainDataset(Dataset[RawTrainData]):
                     .astype(np.float32, copy=False)
                 )
                 for ds in selected
-            )
+            ]
+            if not self.forcing:
+                arrays.append(self._noise_forcing(idx, step))
+            prognostic, boundary = arrays
             sample.steps.append((prognostic, boundary))
         sample.load_seconds = time.perf_counter() - start_time
         return sample
@@ -274,13 +311,13 @@ class TrainDataLoader:
         device: torch.device,
     ):
         self._dataloader = dataloader
-        self._dataset = dataset
+        self.dataset = dataset
         self._device = device
         self.sampler = dataloader.sampler
 
     def __iter__(self):
         for raw in self._dataloader:
-            yield self._dataset.to_train_data(raw, self._device)
+            yield self.dataset.to_train_data(raw, self._device)
 
     def __len__(self) -> int:
         return len(self._dataloader)

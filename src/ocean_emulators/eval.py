@@ -38,6 +38,10 @@ class Eval:
 
     def __init__(self, cfg: EvalConfig) -> None:
         self.cfg = cfg
+        if not cfg.data.forcing:
+            raise NotImplementedError(
+                "Rollouts with noise in place of the forcing are not implemented"
+            )
         self.output_dir = cfg.experiment.output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.device = init_eval_backend(cfg.backend)

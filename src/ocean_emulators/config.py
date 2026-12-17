@@ -89,6 +89,13 @@ class DataConfig(BaseConfig):
     concurrent_compute: bool = Field(
         default=True, description="Read the variables of a sample in parallel threads."
     )
+    forcing: bool = Field(
+        default=True,
+        description=(
+            "Read the forcing from the data. If false, the forcing is replaced by "
+            "independent N(0, 1) noise in normalized units (zero on land)."
+        ),
+    )
 
     def open(self, use_dask: bool) -> DataSource:
         return DataSource.from_root(self.data_root, use_dask=use_dask)
