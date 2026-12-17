@@ -17,11 +17,22 @@ logger = logging.getLogger(__name__)
 
 
 def train_batch(
-    model: torch.nn.Module, batch: TrainData, loss_fn: NormalizedDeltaLoss
+    model: torch.nn.Module,
+    batch: TrainData,
+    loss_fn: NormalizedDeltaLoss,
+    channel_weights: torch.Tensor | None = None,
 ) -> TrainBatchOutput:
-    """Loss of an autoregressive rollout over all steps of the batch."""
+    """Loss of an autoregressive rollout over all steps of the batch.
+
+    The loss is the mean over channels, weighted if `channel_weights` is given; the
+    per-channel losses in the output are always unweighted.
+    """
     loss_per_channel = model(batch, loss_fn=partial(loss_fn, wet=batch.label_mask))
-    return TrainBatchOutput(loss_per_channel.mean(), loss_per_channel)
+    if channel_weights is None:
+        loss = loss_per_channel.mean()
+    else:
+        loss = (channel_weights * loss_per_channel).mean()
+    return TrainBatchOutput(loss, loss_per_channel)
 
 
 @torch.no_grad()

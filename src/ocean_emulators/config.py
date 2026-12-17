@@ -144,6 +144,18 @@ class TrainConfig(TopLevelConfig):
         default=6e-4, description="Initial value; cosine decay to zero over `epochs`."
     )
     ema_decay: float = 0.999
+    loss_weighting: Literal["none", "dynamic"] = Field(
+        default="none",
+        description=(
+            "none: unweighted loss (the released model). dynamic: per-variable weights "
+            "that follow 1 / loss, as in the Samudra 2 paper; validation stays unweighted."
+        ),
+    )
+    dynamic_limit: float = Field(
+        default=20.0,
+        ge=1.0,
+        description="Largest ratio of two dynamic weights (L in the paper).",
+    )
     save_freq: int = Field(default=5, description="Keep a checkpoint every N epochs.")
     preemptible: bool = Field(
         default=True, description="Resume from the latest checkpoint if there is one."

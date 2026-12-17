@@ -1,5 +1,6 @@
 """Train, resume and evaluate a tiny model on the CPU, and load the shipped configs."""
 
+import copy
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,7 @@ from ocean_emulators.aggregator.validate import map as mean_map
 from ocean_emulators.aggregator.validate import snapshot
 from ocean_emulators.config import EvalConfig, TrainConfig
 from ocean_emulators.constants import PROGNOSTIC_VARS
+from ocean_emulators.datasets import TrainData
 from ocean_emulators.eval import Eval
 from ocean_emulators.train import Trainer
 from ocean_emulators.utils.multiton import MultitonScope
@@ -127,3 +129,38 @@ def test_train_with_noise_forcing(train_config, eval_config, no_plots):
     eval_config.data.forcing = False
     with MultitonScope(), pytest.raises(NotImplementedError):
         Eval(eval_config)
+
+
+def test_train_with_dynamic_weights(train_config, no_plots):
+    train_config.loss_weighting = "dynamic"
+    train_config.epochs = 1
+    with MultitonScope():
+        trainer = Trainer(train_config)
+        # The weight update reuses the extra pass without changing what it does
+        data = next(iter(trainer.train_loader))
+        twin = copy.deepcopy(trainer.model)
+        first_step = TrainData(data.label_mask)
+        first_step.append(*data[0])
+        with torch.no_grad():
+            twin(first_step)
+        trainer._update_batch_norm(data)
+        assert_same(trainer.model.state_dict(), twin.state_dict())
+        weights = trainer.dynamic_weights
+        assert weights is not None
+        assert not torch.equal(weights.scale, torch.ones(77))
+
+        trainer.run()
+        scale = weights.scale.clone()
+    saved = torch.load(train_config.experiment.nets_dir / "ckpt.pt")
+    assert torch.equal(saved["dynamic_weights"]["scale"], scale)
+
+    train_config.epochs = 2
+    with MultitonScope():
+        resumed = Trainer(train_config)
+        assert resumed.dynamic_weights is not None
+        assert torch.equal(resumed.dynamic_weights.scale, scale)
+        resumed.run()
+
+    train_config.loss_weighting = "none"
+    with MultitonScope(), pytest.raises(ValueError, match="loss weighting"):
+        Trainer(train_config)

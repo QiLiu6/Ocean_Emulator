@@ -13,6 +13,7 @@ import random
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -53,7 +54,7 @@ from ocean_emulators.utils.logging import (
     handle_logging,
     handle_warnings,
 )
-from ocean_emulators.utils.loss import NormalizedDeltaLoss
+from ocean_emulators.utils.loss import DynamicChannelWeights, NormalizedDeltaLoss
 from ocean_emulators.utils.train import CheckpointPaths, load_model_state
 from ocean_emulators.utils.wandb import Metrics, WandBLogger
 
@@ -103,6 +104,9 @@ class Trainer:
         self.loss_fn = NormalizedDeltaLoss(
             self.model.normalized_delta_target.statistics_sha256
         )
+        self.dynamic_weights: DynamicChannelWeights | None = None
+        if cfg.loss_weighting == "dynamic":
+            self.dynamic_weights = DynamicChannelWeights(cfg.dynamic_limit, self.device)
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=cfg.learning_rate)
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             self.optimizer, T_max=cfg.epochs
@@ -228,7 +232,10 @@ class Trainer:
             if self.num_batches_seen == 0:
                 get_model_summary(self.model, data, self.cfg.debug)
 
-            output = train_batch(self.model, data, self.loss_fn)
+            weights = None
+            if self.dynamic_weights is not None:
+                weights = self.dynamic_weights.weights()
+            output = train_batch(self.model, data, self.loss_fn, weights)
             output.loss.backward()
             aggregator.record_batch(output)
             self.num_batches_seen += 1
@@ -254,6 +261,15 @@ class Trainer:
                 "train/batch/data_load_time": meters["data_load_time"].value,
                 "train/batch/data_wait_time": meters["data_wait_time"].value,
             }
+            if self.dynamic_weights is not None:
+                scale = self.dynamic_weights.scale
+                metrics["train/batch/loss_unweighted"] = per_channel.mean()
+                metrics.update(
+                    {
+                        f"train/loss_weight/{name}": weight
+                        for name, weight in zip(PROGNOSTIC_VARS, scale, strict=True)
+                    }
+                )
             if meters["iter_time"].count > 0:
                 metrics["train/batch/iter_time"] = meters["iter_time"].value
             self.wandb_logger.log(metrics, step=self.num_batches_seen)
@@ -268,12 +284,18 @@ class Trainer:
     def _update_batch_norm(self, data: TrainData) -> None:
         """One extra forward pass on the first step, after the optimizer step.
 
-        It only changes the running statistics of the BatchNorm layers. The released
-        model was trained with it, so it is needed to reproduce that training.
+        It changes the running statistics of the BatchNorm layers. The released
+        model was trained with it, so it is needed to reproduce that training. With
+        dynamic loss weighting, the per-channel loss of this pass updates the weights,
+        as in the original dynamic loss.
         """
         first_step = TrainData(data.label_mask)
         first_step.append(*data[0])
-        self.model(first_step)
+        if self.dynamic_weights is None:
+            self.model(first_step)
+        else:
+            loss_fn = partial(self.loss_fn, wet=data.label_mask)
+            self.dynamic_weights.update(self.model(first_step, loss_fn=loss_fn))
 
     # --------------------------------------------------------------------- validation
     def validate_one_epoch(self, epoch: int) -> dict:
@@ -384,6 +406,11 @@ class Trainer:
             "wandb_id": self.wandb_id,
             "wandb_name": self.wandb_name,
             "loss_fn_state": self.loss_fn.state_dict(),
+            "dynamic_weights": (
+                None
+                if self.dynamic_weights is None
+                else self.dynamic_weights.state_dict()
+            ),
             "normalized_delta_target": unwrap(
                 self.model
             ).normalized_delta_target.specification(),
@@ -399,6 +426,14 @@ class Trainer:
         target = unwrap(self.model).normalized_delta_target
         target.check_specification(checkpoint["normalized_delta_target"])
         self.loss_fn.load_state_dict(checkpoint["loss_fn_state"])
+        saved_weights = checkpoint.get("dynamic_weights")
+        if (saved_weights is None) != (self.dynamic_weights is None):
+            raise ValueError(
+                f"The checkpoint and the config ({self.cfg.loss_weighting}) "
+                "differ in the loss weighting"
+            )
+        if self.dynamic_weights is not None and saved_weights is not None:
+            self.dynamic_weights.load_state_dict(saved_weights)
         load_model_state(self.model, checkpoint)
         self._ema = EMATracker.from_state(checkpoint["ema"], self.model)
         self.optimizer.load_state_dict(checkpoint["optimizer"])
