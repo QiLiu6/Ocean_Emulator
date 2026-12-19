@@ -134,3 +134,45 @@ def test_noise_forcing_depends_on_epoch_only(src):
     torch.testing.assert_close(noise_batch(other, [4]).get_input(0), first)
     dataset.set_epoch(1)
     assert not torch.equal(noise_batch(dataset, [4]).get_input(0), first)
+
+
+def test_inference_noise_forcing(src):
+    """forcing=False: same states and targets, forcing is N(0, 1) on wet cells, 0 on land."""
+    real = InferenceDataset(src)
+    noisy = InferenceDataset(src, forcing=False, seed=3)
+    n_state = len(PROGNOSTIC_VARS) * 2
+    torch.testing.assert_close(noisy.initial_prognostic, real.initial_prognostic)
+    torch.testing.assert_close(
+        noisy.inference_target(slice(None)), real.inference_target(slice(None))
+    )
+    forcing = noisy.boundary(slice(None))
+    assert forcing.shape == real.boundary(slice(None)).shape
+    wet = src.masks.boundary.expand_as(forcing)
+    assert torch.all(forcing[~wet] == 0)
+    values = forcing[wet].double()
+    assert abs(values.mean().item()) < 0.01
+    assert abs(values.std().item() - 1) < 0.01
+    for step in range(len(noisy)):
+        drawn = np.random.default_rng((3, step)).standard_normal(
+            (2, len(BOUNDARY_VARS), *forcing.shape[2:])
+        )
+        z = torch.from_numpy(drawn.reshape(-1, *drawn.shape[2:])).float()
+        torch.testing.assert_close(forcing[step], torch.where(wet[step], z, 0.0))
+        x, _ = noisy[step]
+        torch.testing.assert_close(x[0, n_state:], forcing[step])
+        torch.testing.assert_close(x[0, :n_state], real[step][0][0, :n_state])
+
+
+def test_inference_noise_forcing_by_step_and_seed(src):
+    noisy = InferenceDataset(src, forcing=False, seed=3)
+    whole = noisy.boundary(slice(None))
+    one_by_one = torch.cat([noisy.boundary(k) for k in range(len(noisy))])
+    torch.testing.assert_close(one_by_one, whole)
+    torch.testing.assert_close(noisy.boundary(slice(2, 5)), whole[2:5])
+    torch.testing.assert_close(
+        InferenceDataset(src, forcing=False, seed=3).boundary(slice(None)), whole
+    )
+    assert not torch.equal(
+        InferenceDataset(src, forcing=False, seed=4).boundary(slice(None)), whole
+    )
+    assert not torch.equal(whole[0], whole[1])

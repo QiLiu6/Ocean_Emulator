@@ -124,6 +124,11 @@ def build_eval(args):
             f"--inference_time.end={end}",
         ]
     )
+    if not cfg.data.forcing:
+        raise NotImplementedError(
+            "long rollouts repeat a forcing window and remove its net heat flux, "
+            "which has no meaning for noise forcing (data.forcing=false)"
+        )
     wandb_cfg = cfg.experiment.wandb.model_dump()
     cfg.experiment.wandb.mode = "disabled"  # this script logs its own run
     cfg.experiment.output_dir.mkdir(parents=True, exist_ok=True)

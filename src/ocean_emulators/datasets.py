@@ -38,11 +38,17 @@ class InferenceDataset(Dataset):
 
     Item k holds the input and target of model step k. Successive items do not overlap:
         0 -> states [0, 1], [2, 3];  1 -> [2, 3], [4, 5];  2 -> [4, 5], [6, 7]; ...
+
+    With `forcing=False` the forcing is not read: the normalized forcing of model step k
+    is noise z ~ N(0, 1) drawn from `default_rng((seed, k))`, with zero on land. It is new
+    in every step and the same however the steps are requested (one by one or in slices).
     """
 
     @elapsed
-    def __init__(self, src: DataSource):
+    def __init__(self, src: DataSource, *, forcing: bool = True, seed: int = 0):
         super().__init__()
+        self.forcing = forcing
+        self.seed = seed
         self._prognostic_src = src.filter(PROGNOSTIC_VARS)
         self._boundary_src = src.filter(BOUNDARY_VARS)
         self._times = src.data.time
@@ -93,7 +99,25 @@ class InferenceDataset(Dataset):
     def boundary(self, steps: int | slice) -> torch.Tensor:
         """Normalized forcing at the input times of the given steps."""
         index = self._time_index(steps, target=False)
+        if not self.forcing:
+            return self._noise_forcing(index.shape[0], steps)
         return self._load(self._boundary_src, index, self.wet_surface)
+
+    def _noise_forcing(self, n_steps: int, steps: int | slice) -> torch.Tensor:
+        """Noise in place of the normalized forcing: (step, time * variable, lat, lon)."""
+        if isinstance(steps, int):
+            steps = slice(steps, steps + 1)
+        sizes = self._boundary_src.data.sizes
+        shape = (N_INPUT_TIMES, len(BOUNDARY_VARS), sizes["lat"], sizes["lon"])
+        z = np.stack(
+            [
+                np.random.default_rng((self.seed, k)).standard_normal(shape)
+                for k in range(self.size)[steps]
+            ]
+        )
+        assert len(z) == n_steps
+        values = torch.from_numpy(z.astype(np.float32))
+        return _flatten_time(torch.where(self.wet_surface, values, 0.0))
 
     def inference_target(self, steps: int | slice) -> torch.Tensor:
         index = self._time_index(steps, target=True)

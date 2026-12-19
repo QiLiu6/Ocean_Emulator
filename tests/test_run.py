@@ -127,8 +127,14 @@ def test_train_with_noise_forcing(train_config, eval_config, no_plots):
     assert saved.data.forcing is False
 
     eval_config.data.forcing = False
-    with MultitonScope(), pytest.raises(NotImplementedError):
-        Eval(eval_config)
+    eval_config.ckpt_path = train_config.experiment.nets_dir / "ema_ckpt.pt"
+    with MultitonScope():
+        evaluation = Eval(eval_config)
+        assert not evaluation.inference_dataset.forcing
+        assert evaluation.inference_dataset.seed == eval_config.experiment.rand_seed
+        evaluation.run()
+    predictions = xr.open_zarr(evaluation.output_dir / "predictions.zarr")
+    assert np.isfinite(predictions["thetao_0"]).all()
 
 
 def test_train_with_dynamic_weights(train_config, no_plots):
