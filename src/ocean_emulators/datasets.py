@@ -33,6 +33,22 @@ def _flatten_time(x: torch.Tensor) -> torch.Tensor:
     return rearrange(x, "batch time var lat lon -> batch (time var) lat lon")
 
 
+def noise_forcing(
+    seed: int, steps: Sequence[int], wet_surface: torch.Tensor
+) -> torch.Tensor:
+    """Noise in place of the normalized forcing of the given model steps.
+
+    Step k gets z ~ N(0, 1) from `default_rng((seed, k))`, zero on land, as
+    (step, time * variable, lat, lon). The values depend only on (seed, k).
+    """
+    shape = (N_INPUT_TIMES, len(BOUNDARY_VARS), *wet_surface.shape[-2:])
+    z = np.stack(
+        [np.random.default_rng((seed, k)).standard_normal(shape) for k in steps]
+    )
+    values = torch.from_numpy(z.astype(np.float32))
+    return _flatten_time(torch.where(wet_surface, values, 0.0))
+
+
 class InferenceDataset(Dataset):
     """Initial condition, forcing and OM4 truth for a rollout.
 
@@ -40,7 +56,7 @@ class InferenceDataset(Dataset):
         0 -> states [0, 1], [2, 3];  1 -> [2, 3], [4, 5];  2 -> [4, 5], [6, 7]; ...
 
     With `forcing=False` the forcing is not read: the normalized forcing of model step k
-    is noise z ~ N(0, 1) drawn from `default_rng((seed, k))`, with zero on land. It is new
+    is noise z ~ N(0, 1) drawn from `default_rng((seed, k))` (`noise_forcing`), with zero on land. It is new
     in every step and the same however the steps are requested (one by one or in slices).
     """
 
@@ -107,17 +123,9 @@ class InferenceDataset(Dataset):
         """Noise in place of the normalized forcing: (step, time * variable, lat, lon)."""
         if isinstance(steps, int):
             steps = slice(steps, steps + 1)
-        sizes = self._boundary_src.data.sizes
-        shape = (N_INPUT_TIMES, len(BOUNDARY_VARS), sizes["lat"], sizes["lon"])
-        z = np.stack(
-            [
-                np.random.default_rng((self.seed, k)).standard_normal(shape)
-                for k in range(self.size)[steps]
-            ]
-        )
-        assert len(z) == n_steps
-        values = torch.from_numpy(z.astype(np.float32))
-        return _flatten_time(torch.where(self.wet_surface, values, 0.0))
+        noise = noise_forcing(self.seed, range(self.size)[steps], self.wet_surface)
+        assert len(noise) == n_steps
+        return noise
 
     def inference_target(self, steps: int | slice) -> torch.Tensor:
         index = self._time_index(steps, target=True)

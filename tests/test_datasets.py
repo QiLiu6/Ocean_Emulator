@@ -7,6 +7,7 @@ from ocean_emulators.datasets import (
     InferenceDataset,
     TrainDataset,
     collate_raw_train_data,
+    noise_forcing,
 )
 from ocean_emulators.utils.data import DataSource
 from tests.conftest import N_TIMES
@@ -176,3 +177,17 @@ def test_inference_noise_forcing_by_step_and_seed(src):
         InferenceDataset(src, forcing=False, seed=4).boundary(slice(None)), whole
     )
     assert not torch.equal(whole[0], whole[1])
+
+
+def test_noise_forcing_any_step(src):
+    """The long rollout draws noise past the data window; it continues the dataset's noise."""
+    noisy = InferenceDataset(src, forcing=False, seed=3)
+    n = len(noisy)
+    wet = src.masks.boundary
+    torch.testing.assert_close(
+        noise_forcing(3, range(n), wet), noisy.boundary(slice(None)), rtol=0, atol=0
+    )
+    later = noise_forcing(3, [n, n + 1000], wet)
+    assert later.shape == (2, *noisy.boundary(0).shape[1:])
+    torch.testing.assert_close(noise_forcing(3, [n + 1000], wet)[0], later[1])
+    assert not torch.equal(later[0], later[1])

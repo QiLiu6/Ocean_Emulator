@@ -5,12 +5,18 @@ Protocol of the original Samudra multi-century runs: a 10-year forcing window (d
 constant so that the net surface heat flux over the window is zero. The initial condition
 is the OM4 state at the start of the window.
 
+With --data.forcing=false the forcing is replaced by noise: model step k gets the same
+N(0, 1) draw as in eval.py (`noise_forcing`, seed experiment.rand_seed), new in every step.
+The window then only sets the initial condition; no heat flux is removed.
+
 The rollout never stops early. OHC/OHC0 outside [1/ratio, ratio] and non-finite values are
 only flagged (summary.json and W&B). OHC = rho0 * cp * sum(T * dz * area) over ocean cells,
 with T in degrees C.
 
     python scripts/long_rollout.py configs/eval.yaml              # 200 years
     python scripts/long_rollout.py configs/eval.yaml --resume     # continue from the last restart
+    python scripts/long_rollout.py configs/eval.yaml --ckpt_path=<ckpt> --data.forcing=false
+                        # other arguments are options of the evaluation config
     python scripts/long_rollout.py configs/eval.yaml --validate runs/<eval>/predictions.zarr
                         # 5 steps from 2014-10-05, compared to a forecast made by eval.py
 
@@ -40,6 +46,7 @@ from ocean_emulators.constants import (
     RHO_0,
     TensorMap,
 )
+from ocean_emulators.datasets import noise_forcing
 from ocean_emulators.eval import Eval
 from ocean_emulators.utils.data import spherical_area
 from ocean_emulators.utils.logging import handle_logging, handle_warnings
@@ -50,6 +57,11 @@ LAYERS = {
     "ohc_650_2100m": slice(10, 14),
     "ohc_2100m_bottom": slice(14, 19),
 }
+SET_BY_SCRIPT = (
+    "--experiment.name",
+    "--inference_time.start",
+    "--inference_time.end",
+)
 DAYS_PER_YEAR = 365.25
 STEP_DAYS = 5
 
@@ -58,7 +70,9 @@ log = logging.getLogger("long_rollout")
 
 def parse():
     p = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
     p.add_argument(
         "config",
@@ -101,7 +115,11 @@ def parse():
         metavar="ZARR",
         help="compare 5 steps from 2014-10-05 to this forecast",
     )
-    args = p.parse_args()
+    args, overrides = p.parse_known_args()
+    for o in overrides:
+        if not o.startswith("--") or o.split("=")[0] in SET_BY_SCRIPT:
+            p.error(f"not an option of the evaluation config this script can set: {o}")
+    args.overrides = overrides
     if args.validate:
         args.name, args.start, args.end = (
             "long_rollout_validate",
@@ -119,16 +137,12 @@ def build_eval(args):
     cfg = EvalConfig.from_yaml_and_cli(
         [
             args.config,
+            *args.overrides,
             f"--experiment.name={args.name}",
             f"--inference_time.start={args.start}",
             f"--inference_time.end={end}",
         ]
     )
-    if not cfg.data.forcing:
-        raise NotImplementedError(
-            "long rollouts repeat a forcing window and remove its net heat flux, "
-            "which has no meaning for noise forcing (data.forcing=false)"
-        )
     wandb_cfg = cfg.experiment.wandb.model_dump()
     cfg.experiment.wandb.mode = "disabled"  # this script logs its own run
     cfg.experiment.output_dir.mkdir(parents=True, exist_ok=True)
@@ -173,6 +187,42 @@ def net_zero_shift(ev, t_sel, n_states):
     a = np.where(wet, area, 0.0)
     flux = np.nansum(np.where(wet, hfds, 0.0) * a, axis=(1, 2))  # W per state
     return float(flux.sum() / (a.sum() * n_states))
+
+
+def repeated_forcing(args, ev, ds, n_pairs, times, dev):
+    """Forcing of one window cycle on the device, net heat flux removed unless --no-shift."""
+    n_states = 2 * n_pairs
+    net_flux = net_zero_shift(ev, times, n_states)
+    c = 0.0 if args.no_shift else net_flux
+    log.info(
+        f"net heat flux over the window: {net_flux:.6f} W m-2; removed: {c:.6f} W m-2"
+    )
+    forcing = load_forcing(ds, n_pairs, dev)
+    wet_surf = ev.src.masks.boundary.to(dev)
+    boundary = ev.src.filter(BOUNDARY_VARS)
+    bmean, bstd = (
+        {v: float(stat[v]) for v in BOUNDARY_VARS}
+        for stat in (boundary.means, boundary.stds)
+    )
+    # Check the channel order: the first forcing pair must give back the raw fields
+    raw = boundary.data.sel(time=slice(times[0], times[1]))
+    for j, v in enumerate(BOUNDARY_VARS):
+        for t in range(2):
+            fv = forcing[0, 4 * t + j].double().cpu().numpy() * bstd[v] + bmean[v]
+            rv = raw[v].isel(time=t).values
+            m = wet_surf.cpu().numpy() & np.isfinite(rv)
+            assert np.allclose(
+                fv[m], rv[m], rtol=1e-4, atol=1e-4 * np.abs(rv[m]).max()
+            ), f"wrong forcing {v} t={t}"
+    for v in ("hfds", "hfds_anomalies"):
+        for ch in (BOUNDARY_VARS.index(v), 4 + BOUNDARY_VARS.index(v)):
+            forcing[:, ch] = torch.where(
+                wet_surf, forcing[:, ch] - c / bstd[v], forcing[:, ch]
+            )
+    log.info(
+        f"forcing tensor {tuple(forcing.shape)} on {dev}, {forcing.numel() * 4 / 2**30:.2f} GiB"
+    )
+    return forcing, c
 
 
 class OHC:
@@ -271,38 +321,14 @@ def main():
         f"forcing window {args.start} .. {args.end}: {n_states} states, {n_pairs} model steps per cycle"
     )
 
-    net_flux = net_zero_shift(ev, times, n_states)
-    c = 0.0 if args.no_shift else net_flux
-    log.info(
-        f"net heat flux over the window: {net_flux:.6f} W m-2; removed: {c:.6f} W m-2"
-    )
-
-    forcing = load_forcing(ds, n_pairs, dev)
-    wet_surf = ev.src.masks.boundary.to(dev)
-    boundary = ev.src.filter(BOUNDARY_VARS)
-    bmean, bstd = (
-        {v: float(stat[v]) for v in BOUNDARY_VARS}
-        for stat in (boundary.means, boundary.stds)
-    )
-    # Check the channel order: the first forcing pair must give back the raw fields
-    raw = boundary.data.sel(time=slice(times[0], times[1]))
-    for j, v in enumerate(BOUNDARY_VARS):
-        for t in range(2):
-            fv = forcing[0, 4 * t + j].double().cpu().numpy() * bstd[v] + bmean[v]
-            rv = raw[v].isel(time=t).values
-            m = wet_surf.cpu().numpy() & np.isfinite(rv)
-            assert np.allclose(
-                fv[m], rv[m], rtol=1e-4, atol=1e-4 * np.abs(rv[m]).max()
-            ), f"wrong forcing {v} t={t}"
-    for v in ("hfds", "hfds_anomalies"):
-        for ch in (BOUNDARY_VARS.index(v), 4 + BOUNDARY_VARS.index(v)):
-            forcing[:, ch] = torch.where(
-                wet_surf, forcing[:, ch] - c / bstd[v], forcing[:, ch]
-            )
-    log.info(
-        f"forcing tensor {tuple(forcing.shape)} on {dev}, {forcing.numel() * 4 / 2**30:.2f} GiB"
-    )
-
+    noise = not ev.cfg.data.forcing
+    seed = ev.cfg.experiment.rand_seed
+    if noise:
+        forcing, c = None, None
+        log.info(f"forcing: N(0, 1) noise, new every step, seed {seed}")
+    else:
+        forcing, c = repeated_forcing(args, ev, ds, n_pairs, times, dev)
+    wet_surf_cpu = ev.src.masks.boundary
     diag = OHC(ev, dev)
     max_steps = args.max_steps or int(
         math.ceil(args.max_years * DAYS_PER_YEAR / (2 * STEP_DAYS))
@@ -364,6 +390,7 @@ def main():
         "start": args.start,
         "end": args.end,
         "n_pairs": n_pairs,
+        "forcing": f"noise, seed {seed}" if noise else "repeated window",
         "hf_shift_W_m2": c,
         "ohc0_J": ohc0,
         "ckpt": str(ev.cfg.ckpt_path),
@@ -404,7 +431,11 @@ def main():
     H, W = z.shape[-2:]
     with torch.no_grad():
         for k in range(k_start, max_steps):
-            x_in = torch.cat((z, forcing[k % n_pairs][None]), dim=1)
+            if forcing is None:
+                f_k = noise_forcing(seed, [k], wet_surf_cpu).to(dev)
+            else:
+                f_k = forcing[k % n_pairs][None]
+            x_in = torch.cat((z, f_k), dim=1)
             z = model.decode_prediction(x_in, model.forward_once(x_in))
             zz = z.view(2, 77, H, W)
             d = diag.diagnostics(zz).cpu().numpy()
@@ -422,7 +453,9 @@ def main():
                         day,
                         yr,
                         (2 * (k + 1) + slot) // n_states,
-                        win_dates[(2 * (k + 1) + slot) % n_states],
+                        "noise"
+                        if noise
+                        else win_dates[(2 * (k + 1) + slot) % n_states],
                         *d[slot],
                         ratio,
                         d[slot, 0] - ohc0,
