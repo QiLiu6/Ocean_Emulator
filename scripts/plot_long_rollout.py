@@ -119,7 +119,12 @@ def main():
 
     # 1. ratio, log axis with the flag limits
     ax = axs[0]
+    log_axis = bool((em.ohc_ratio > 0).all())
+    lo = min(em.ohc_ratio.min(), 1 / meta["ratio"])
+    hi = max(em.ohc_ratio.max(), 1.0)
     for r in (1 / meta["ratio"], meta["ratio"]):
+        if not log_axis and not lo <= r <= hi:
+            continue  # off the linear axis
         ax.axhline(r, color=MUTED, lw=1, ls=(0, (4, 3)))
         ax.text(
             end, r, f"  flag at {r:g}×", va="center", ha="left", color=INK2, fontsize=9
@@ -133,11 +138,20 @@ def main():
         lw=2,
         label="OM4 (forcing window)",
     )
-    ax.set_yscale("log")
-    ax.set_ylim(0.05, 20)
+    # a log axis cannot show a ratio <= 0 (temperatures in °C can make OHC negative)
+    if log_axis:
+        ax.set_yscale("log")
+        ax.set_ylim(0.05, 20)
+        ax.set_title("Global ocean heat content relative to the initial state")
+    else:
+        pad = 0.05 * (hi - lo)
+        ax.set_ylim(lo - pad, hi + pad)
+        ax.set_title(
+            "Global ocean heat content relative to the initial state "
+            "(linear axis: the ratio falls to 0 or below)"
+        )
     ax.set_ylabel("OHC / OHC$_0$")
-    ax.set_title("Global ocean heat content relative to the initial state")
-    ax.legend(frameon=False, loc="upper left")
+    ax.legend(frameon=False, loc="best")
 
     # 2. total anomaly
     ax = axs[1]
@@ -156,7 +170,7 @@ def main():
         if meta["hf_shift_W_m2"]
         else "Global OHC anomaly"
     )
-    ax.legend(frameon=False, loc="upper left")
+    ax.legend(frameon=False, loc="best")
 
     # 3. layers
     ax = axs[2]
@@ -176,7 +190,7 @@ def main():
         )
     ax.set_ylabel("OHC anomaly [ZJ]")
     ax.set_title("Emulator OHC anomaly by layer")
-    ax.legend(frameon=False, loc="upper left")
+    ax.legend(frameon=False, loc="best")
 
     # 4. temperatures (same unit, one axis)
     ax = axs[3]
@@ -191,16 +205,25 @@ def main():
     ax.set_ylabel("Temperature [°C]")
     ax.set_xlabel(f"Model years since the {meta['start']} initial condition")
     ax.set_title("Global mean temperature")
-    ax.legend(frameon=False, loc="upper left", ncol=2)
+    ax.legend(frameon=False, loc="best", ncol=2)
 
     for ax in axs:
         style(ax)
-    flags = {
-        k: v for k, v in summary.get("first_flag_year", {}).items() if v is not None
-    }
+    if meta.get("forcing", "repeated window").startswith("noise"):
+        forcing = f"N(0, 1) noise in place of the forcing ({meta['forcing']})"
+    else:
+        forcing = (
+            f"{meta['start'][:4]}–{meta['end'][:4]} forcing cycled, "
+            f"HF shift {-meta['hf_shift_W_m2']:+.3f} W m$^{{-2}}$"
+        )
+    flags = ", ".join(
+        f"{k} from year {v:.1f}"
+        for k, v in summary.get("first_flag_year", {}).items()
+        if v is not None
+    )
     fig.suptitle(
-        f"1° residual (normalized-delta) Samudra 2: long rollout, {meta['start'][:4]}–{meta['end'][:4]} "
-        f"forcing cycled, HF shift {-meta['hf_shift_W_m2']:+.3f} W m$^{{-2}}$\n"
+        f"1° residual Samudra 2, long rollout {a.run_dir.name}\n{forcing}\n"
+        f"checkpoint …/{'/'.join(Path(meta.get('ckpt', '?')).parts[-3:])}\n"
         f"OHC$_0$ = {ohc0:.4e} J; {end:.1f} model years; flags: {flags or 'none'}",
         color=INK,
         fontsize=11,
