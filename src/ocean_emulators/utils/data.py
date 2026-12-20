@@ -112,6 +112,12 @@ class DataSource:
 
         return dataclasses.replace(self, data=self.data.sel(time=time.time_slice))
 
+    def reversed_in_time(self) -> Self:
+        """The same data with the time axis reversed (for a backward-in-time model)."""
+        return dataclasses.replace(
+            self, data=self.data.isel(time=slice(None, None, -1))
+        )
+
     def normalize(self) -> xr.Dataset:
         """Normalized data with NaN (land) set to zero."""
         return ((self.data - self.means) / self.stds).fillna(0.0)

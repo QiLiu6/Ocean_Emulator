@@ -96,9 +96,22 @@ class DataConfig(BaseConfig):
             "independent N(0, 1) noise in normalized units (zero on land)."
         ),
     )
+    time_reversed: bool = Field(
+        default=False,
+        description=(
+            "Reverse the time axis of each period (training, validation, inference) after "
+            "slicing it: the model learns, or is run, backward in time. Samples are built "
+            "exactly as forward; the forcing is taken at the input times."
+        ),
+    )
 
     def open(self, use_dask: bool) -> DataSource:
         return DataSource.from_root(self.data_root, use_dask=use_dask)
+
+    def period(self, src: DataSource, time: TimeConfig) -> DataSource:
+        """The data of one period, in the time direction of the model."""
+        sliced = src.slice(time)
+        return sliced.reversed_in_time() if self.time_reversed else sliced
 
 
 class ModelConfig(BaseConfig):

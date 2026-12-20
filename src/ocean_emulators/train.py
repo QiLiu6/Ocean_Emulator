@@ -151,7 +151,7 @@ class Trainer:
         self, period: TimeConfig, steps: int, *, train: bool
     ) -> TrainDataLoader:
         dataset = TrainDataset(
-            self.src.slice(period),
+            self.cfg.data.period(self.src, period),
             steps,
             self.executor,
             forcing=self.cfg.data.forcing,

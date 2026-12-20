@@ -191,3 +191,35 @@ def test_noise_forcing_any_step(src):
     assert later.shape == (2, *noisy.boundary(0).shape[1:])
     torch.testing.assert_close(noise_forcing(3, [n + 1000], wet)[0], later[1])
     assert not torch.equal(later[0], later[1])
+
+
+def test_time_reversed_train_samples(src):
+    """Reversed data: sample i, step k = the forward states flipped, forcing at the inputs."""
+    dataset = TrainDataset(src.reversed_in_time(), steps=3)
+    assert len(dataset) == N_TIMES - 3 * 2 - 1
+    last = N_TIMES - 1
+    starts = (0, 7, len(dataset) - 1)
+    batch = dataset.to_train_data(
+        collate_raw_train_data([dataset[i] for i in starts]), CPU
+    )
+    for sample, start in enumerate(starts):
+        for step in range(3):
+            t = last - (start + 2 * step)  # forward index of the first input
+            x, y = batch[step]
+            states = expected_states(src, PROGNOSTIC_VARS, [t, t - 1])
+            forcing = expected_states(src, BOUNDARY_VARS, [t, t - 1])
+            label = expected_states(src, PROGNOSTIC_VARS, [t - 2, t - 3])
+            torch.testing.assert_close(x[sample], torch.cat((states, forcing)))
+            torch.testing.assert_close(y[sample], label)
+
+
+def test_time_reversed_inference(src):
+    forward, backward = InferenceDataset(src), InferenceDataset(src.reversed_in_time())
+    assert len(backward) == len(forward)
+    n = src.data.time.size
+    torch.testing.assert_close(
+        backward.initial_prognostic,
+        expected_states(src, PROGNOSTIC_VARS, [n - 1, n - 2])[None],
+    )
+    times = backward.get_target_time(start_step=0, num_steps=2)
+    np.testing.assert_array_equal(times, src.data.time[::-1][2:6])

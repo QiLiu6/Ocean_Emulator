@@ -137,6 +137,34 @@ def test_train_with_noise_forcing(train_config, eval_config, no_plots):
     assert np.isfinite(predictions["thetao_0"]).all()
 
 
+def test_train_and_eval_time_reversed(train_config, eval_config, no_plots):
+    train_config.data.time_reversed = True
+    train_config.epochs = 1
+    with MultitonScope():
+        trainer = Trainer(train_config)
+        times = trainer.train_loader.dataset._prognostic_src.data.time.to_numpy()
+        assert all(a > b for a, b in zip(times, times[1:]))
+        forward = trainer.src.slice(train_config.train_time).data.time.to_numpy()
+        assert list(times) == list(forward[::-1])
+        trainer.run()
+    saved = TrainConfig.from_yaml_and_cli(
+        [str(train_config.experiment.output_dir / "config.yaml")]
+    )
+    assert saved.data.time_reversed is True
+
+    eval_config.data.time_reversed = True
+    eval_config.ckpt_path = train_config.experiment.nets_dir / "ema_ckpt.pt"
+    with MultitonScope():
+        evaluation = Eval(eval_config)
+        evaluation.run()
+    predictions = xr.open_zarr(evaluation.output_dir / "predictions.zarr")
+    assert np.isfinite(predictions["thetao_0"]).all()
+    # The forecast runs backward from the end of the inference period
+    times = predictions.time.to_numpy()
+    assert all(a > b for a, b in zip(times, times[1:]))
+    assert str(times[0])[:10] < "2001-10-01"
+
+
 def test_train_with_dynamic_weights(train_config, no_plots):
     train_config.loss_weighting = "dynamic"
     train_config.epochs = 1

@@ -143,6 +143,11 @@ def build_eval(args):
             f"--inference_time.end={end}",
         ]
     )
+    if cfg.data.time_reversed:
+        raise NotImplementedError(
+            "long rollouts of a time-reversed model (forcing window and net heat flux "
+            "are set up for forward time)"
+        )
     wandb_cfg = cfg.experiment.wandb.model_dump()
     cfg.experiment.wandb.mode = "disabled"  # this script logs its own run
     cfg.experiment.output_dir.mkdir(parents=True, exist_ok=True)

@@ -48,7 +48,7 @@ class Eval:
         self.area_weights = spherical_area_weights(self.src.data).to(self.device)
         self.normalize = Normalize.init_instance(self.src)
 
-        self.sliced_src = self.src.slice(cfg.inference_time)
+        self.sliced_src = cfg.data.period(self.src, cfg.inference_time)
         self.inference_dataset = InferenceDataset(
             self.sliced_src, forcing=cfg.data.forcing, seed=cfg.experiment.rand_seed
         )
